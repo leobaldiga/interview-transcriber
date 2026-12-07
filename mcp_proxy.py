@@ -26,6 +26,7 @@ import math
 import os
 import re
 import subprocess
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -327,6 +328,18 @@ def _join_transcript_words(words: list[str]) -> str:
     return combined if _is_cjk_or_thai(combined) else " ".join(words)
 
 
+def _continues_thai_combining_sequence(previous_text: str, next_text: str) -> bool:
+    if not previous_text or not next_text:
+        return False
+    next_char = next_text[0]
+    if not (0x0E00 <= ord(next_char) <= 0x0E7F and unicodedata.category(next_char).startswith("M")):
+        return False
+    for char in reversed(previous_text):
+        if not unicodedata.category(char).startswith("M"):
+            return 0x0E00 <= ord(char) <= 0x0E7F
+    return False
+
+
 def _valid_time_bound(value: Any) -> bool:
     if not isinstance(value, (int, float)) or isinstance(value, bool):
         return False
@@ -346,8 +359,8 @@ def _segment_transcript_words(words: list[dict], content_hash: str) -> list[dict
         source_words = [word["text"] for word in current]
         segments.append({
             "segment_id": f"{content_hash[:16]}-{len(segments):06d}",
-            "start_s": current[0]["start"],
-            "end_s": current[-1]["end"],
+            "start_s": min(word["start"] for word in current),
+            "end_s": max(word["end"] for word in current),
             "speaker": current[0]["speaker"],
             "text": _join_transcript_words(source_words),
             "_words": current.copy(),
@@ -359,12 +372,21 @@ def _segment_transcript_words(words: list[dict], content_hash: str) -> list[dict
             next_text = _join_transcript_words(
                 [item["text"] for item in current] + [word["text"]]
             )
-            should_break = (
-                word["speaker"] != current[-1]["speaker"]
-                or word["start"] - current[-1]["end"] > SEGMENT_PAUSE_S
-                or word["end"] - current[0]["start"] > MAX_SEGMENT_DURATION_S
-                or len(current) >= MAX_SEGMENT_WORDS
-                or len(next_text) > MAX_SEGMENT_TEXT_CHARS
+            speaker_changed = word["speaker"] != current[-1]["speaker"]
+            joins_combining_mark = (
+                not speaker_changed
+                and _continues_thai_combining_sequence(current[-1]["text"], word["text"])
+            )
+            current_end = max(item["end"] for item in current)
+            proposed_end = max(current_end, word["end"])
+            should_break = speaker_changed or (
+                not joins_combining_mark
+                and (
+                    word["start"] - current_end > SEGMENT_PAUSE_S
+                    or proposed_end - current[0]["start"] > MAX_SEGMENT_DURATION_S
+                    or len(current) >= MAX_SEGMENT_WORDS
+                    or len(next_text) > MAX_SEGMENT_TEXT_CHARS
+                )
             )
             if should_break:
                 finish()
@@ -503,7 +525,7 @@ async def _fetch_segment_source(job_id: str) -> tuple[dict | None, dict | None, 
         }
 
     normalized_words = []
-    previous_start = previous_end = -1
+    previous_start = -1
     for index, word in enumerate(payload["words"]):
         if (
             not isinstance(word, dict)
@@ -518,12 +540,12 @@ async def _fetch_segment_source(job_id: str) -> tuple[dict | None, dict | None, 
                 "error": "malformed_timestamped_artifact",
                 "message": f"Transcript word {index} has invalid text, timestamps, or speaker label.",
             }
-        if word["start"] < previous_start or word["end"] < previous_end:
+        if word["start"] < previous_start:
             return job, None, {
                 "error": "malformed_timestamped_artifact",
-                "message": f"Transcript word {index} is out of timestamp order.",
+                "message": f"Transcript word {index} starts before the preceding word.",
             }
-        previous_start, previous_end = word["start"], word["end"]
+        previous_start = word["start"]
         normalized_words.append({
             "text": word["text"],
             "start": word["start"],
@@ -1102,8 +1124,13 @@ async def read_transcript_segments(
     joining follows the app's script-aware rule (no inserted spaces). Source
     tokens are never split; an individually oversized segment is reported.
 
-    Continue with next_cursor unchanged. Cursors are tied to the source content,
-    time bounds, page size, and include_words option. Plaintext-only artifacts
+    For every continuation call, repeat the original start_s, end_s,
+    max_segments, and include_words values and pass next_cursor unchanged.
+    Example: read_transcript_segments(job_id, start_s=0, end_s=600,
+    cursor=next_cursor, max_segments=50, include_words=False).
+    Cursors are tied to the source content and all of those request options.
+    A page is limited to 100 segments and 64 KiB; a single oversized segment is
+    reported without splitting or skipping its tokens. Plaintext-only artifacts
     return timing unavailable; timestamps are never estimated.
 
     Args:

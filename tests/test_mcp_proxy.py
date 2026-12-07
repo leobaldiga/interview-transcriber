@@ -314,6 +314,67 @@ def test_read_segments_filters_half_open_window_and_keeps_boundary_segments(fake
     assert out["segments"][1]["speaker"] == "Speaker 1"
 
 
+def test_read_segments_accepts_nested_overlaps_and_uses_actual_coverage(fake_http):
+    _install_transcript(fake_http, [
+        _word("outer", 1.0, 2.0),
+        _word("nested", 1.5, 1.8),
+        _word("overlap", 1.7, 2.4),
+        _word("later", 5.0, 5.5),
+    ])
+
+    out = run(mcp_proxy.read_transcript_segments(
+        "job-1", start_s=2.2, end_s=2.3
+    ))
+
+    assert len(out["segments"]) == 1
+    assert out["segments"][0]["text"] == "outer nested overlap"
+    assert out["segments"][0]["start_s"] == 1.0
+    assert out["segments"][0]["end_s"] == 2.4
+    assert out["segments"][0]["boundary_overlap"] == {
+        "starts_before_start_s": True,
+        "ends_after_end_s": True,
+    }
+
+
+def test_read_segments_rejects_genuinely_out_of_order_starts(fake_http):
+    _install_transcript(fake_http, [
+        _word("later", 2.0, 3.0),
+        _word("earlier", 1.5, 1.8),
+    ])
+
+    out = run(mcp_proxy.read_transcript_segments("job-1"))
+
+    assert out["error"] == "malformed_timestamped_artifact"
+    assert "starts before" in out["message"]
+
+
+@pytest.mark.parametrize("threshold", ["duration", "text", "word_count"])
+def test_thai_combining_mark_stays_with_base_at_segmentation_threshold(
+    fake_http, monkeypatch, threshold
+):
+    if threshold == "duration":
+        monkeypatch.setattr(mcp_proxy, "MAX_SEGMENT_DURATION_S", 1.0)
+        words = [_word("ก", 0.0, 1.0), _word("\u0e34", 1.0, 1.1), _word("ก", 1.1, 1.2)]
+    elif threshold == "text":
+        monkeypatch.setattr(mcp_proxy, "MAX_SEGMENT_TEXT_CHARS", 1)
+        words = [_word("ก", 0.0, 0.1), _word("\u0e34", 0.1, 0.2), _word("ก", 0.2, 0.3)]
+    else:
+        monkeypatch.setattr(mcp_proxy, "MAX_SEGMENT_WORDS", 1)
+        words = [_word("ก", 0.0, 0.1), _word("\u0e34", 0.1, 0.2), _word("ก", 0.2, 0.3)]
+    _install_transcript(fake_http, words)
+
+    out = run(mcp_proxy.read_transcript_segments("job-1"))
+
+    assert out["segments"][0]["text"] == "ก\u0e34"
+    if threshold == "duration":
+        assert out["segments"][0]["end_s"] == 1.1
+    assert "".join(
+        word["text"]
+        for segment in run(mcp_proxy.read_transcript_segments("job-1", include_words=True))["segments"]
+        for word in segment["words"]
+    ) == "".join(word["text"] for word in words)
+
+
 def test_read_segments_paginates_long_single_speaker_without_omissions(fake_http):
     words = [
         _word(f"w{i}", i * 0.1, i * 0.1 + 0.05)
@@ -434,6 +495,8 @@ def test_read_segments_reports_missing_and_malformed_artifacts(fake_http):
     assert run(mcp_proxy.read_transcript_segments("job-1"))["error"] == "malformed_timestamped_artifact"
 
     _install_transcript(fake_http, [{"text": "broken", "start": float("nan"), "end": 1, "speaker": None}])
+    assert run(mcp_proxy.read_transcript_segments("job-1"))["error"] == "malformed_timestamped_artifact"
+    _install_transcript(fake_http, [_word("broken", 1, 0)])
     assert run(mcp_proxy.read_transcript_segments("job-1"))["error"] == "malformed_timestamped_artifact"
 
 

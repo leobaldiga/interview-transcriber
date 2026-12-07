@@ -44,10 +44,13 @@ body.
   grouped at speaker changes, pauses over 1.5 seconds, 5-second duration, 80
   words, or 240 joined text characters. Thai/CJK tokens use the app's
   script-aware joining behavior; token text and punctuation are not normalized.
-  A single source token is not split; if a segment exceeds the response limit it
-  is reported explicitly without truncation.
-  `include_words` defaults to false. Cursors are tied to the source JSON content
-  and request options; restart retrieval if a cursor is rejected as stale or
+  Pages are limited to 100 segments and 64 KiB. A single source token is not
+  split; if a segment exceeds the response limit it is reported explicitly
+  without truncation or skipped tokens.
+  `include_words` defaults to false. For every continuation call, repeat the
+  original `start_s`, `end_s`, `max_segments`, and `include_words` values and
+  pass `next_cursor` unchanged; cursors are tied to the source JSON content and
+  those options. Restart retrieval if a cursor is rejected as stale or
   incompatible. Missing or malformed timed JSON is reported explicitly;
   timing is never estimated from plaintext.
 - **`read_transcript_chunk(job_id, start_char, max_chars?)`** — legacy plaintext
@@ -164,19 +167,26 @@ it. Not needed for correctness — loopback copy is fast.
 
 ## Deploying timestamped retrieval
 
-This repository change does not deploy or restart services. An operator must
-deploy the updated proxy and restart **only** the private MCP service; do not
-restart the transcription app for this change. The private service uses the
-repository `.venv` and serves MCP on `172.21.0.1:8002` with:
+This repository change does not deploy or restart services. The tracked
+`whisper-mcp.service` is documented as a systemd **user** unit, but this does not
+establish which manager installs the separately named
+`whisper-mcp-private.service`; verify its installation scope on the operator's
+deployment. Restart **only** that private MCP service with the manager where it
+is installed; do not restart the transcription app. Its configured command
+should use the repository `.venv` and bind MCP on `172.21.0.1:8002`:
 
 ```ini
 ExecStart=/path/to/interview-transcriber/.venv/bin/uvicorn mcp_proxy:mcp.streamable_http_app --factory --host 172.21.0.1 --port 8002
 ```
 
-Restart only that service:
+Use exactly one of these commands, matching the manager where the unit is
+installed:
 
 ```bash
+# If installed as a user unit:
 systemctl --user restart whisper-mcp-private.service
+# If installed as a system unit:
+sudo systemctl restart whisper-mcp-private.service
 ```
 
 After restarting, refresh tool discovery in the private MCP client if it does
@@ -190,6 +200,21 @@ read_transcript_segments(
   job_id="<operator-supplied-job-id>",
   start_s=0,
   end_s=600,
+  max_segments=50,
+  include_words=false
+)
+```
+
+If the first call returns `has_more=true`, continue with the returned cursor and
+repeat every original option (replace the cursor placeholder with the returned
+`next_cursor`):
+
+```text
+read_transcript_segments(
+  job_id="<same-operator-supplied-job-id>",
+  start_s=0,
+  end_s=600,
+  cursor="<returned-next-cursor>",
   max_segments=50,
   include_words=false
 )
