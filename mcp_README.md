@@ -63,10 +63,21 @@ body.
   ordered by `created_at` then `id`, ascending. Limits are clamped to 1–20 and
   each response is capped at 8192 UTF-8 bytes. Continue with the opaque
   `next_cursor` unchanged; a cursor is valid only for the same filters.
+- **`search_transcripts(query, group?, job_ids?, all_groups?, max_results?, context_chars?, snippets_per_hit?, cursor?)`**
+  — searches transcript text only; use `list_jobs()` for filename or
+  identifier lookups. A group or non-empty `job_ids` list is required unless
+  `all_groups=true` is deliberately supplied. Pages default to 5 jobs (maximum
+  10), with one snippet per job (maximum 2) and 160 characters per snippet
+  (maximum 300). The serialized response is limited to 12,288 bytes; snippets
+  label truncation explicitly and never include estimated timing. Each call
+  scans at most 50 transcripts and reads approximately 50 MiB of source text.
+  Check `search_complete`, `stop_reason`, and `has_more`, and pass
+  `next_cursor` unchanged to continue a partial or paginated search.
 
 `list_audio_files`, `search_transcripts`, and `get_job` also direct callers to
 `read_transcript_segments` for the preferred timed route. Transcript search is
-still plaintext-based; it does not calculate time ranges.
+still plaintext-based; it does not calculate time ranges. Use `list_groups()`
+or `list_jobs()` to discover a narrow search scope before searching.
 
 ## Install dependencies (operator-managed host)
 
