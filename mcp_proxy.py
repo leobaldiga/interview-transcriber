@@ -56,6 +56,9 @@ MAX_SEGMENT_DURATION_S = 5.0
 MAX_SEGMENT_TEXT_CHARS = 240
 MAX_SEGMENT_WORDS = 80
 SEGMENT_PAUSE_S = 1.5
+MAX_SEARCH_RESPONSE_BYTES = 12 * 1024
+MAX_SEARCH_TRANSCRIPTS = 50
+MAX_SEARCH_SOURCE_BYTES = 50 * 1024 * 1024
 
 # Host header values the Streamable HTTP transport will accept (DNS-rebinding
 # protection rejects anything not listed; no "*" wildcard, only exact matches
@@ -426,6 +429,67 @@ def _decode_segment_cursor(cursor: str) -> dict | None:
 
 def _response_size(value: dict) -> int:
     return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+
+def _search_response(value: dict) -> dict:
+    value["response_bytes"] = 0
+    for _ in range(3):
+        value["response_bytes"] = _response_size(value)
+    return value
+
+
+def _search_cursor(index: int, fingerprint: str) -> str:
+    encoded = json.dumps(
+        {"index": index, "fingerprint": fingerprint},
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return base64.urlsafe_b64encode(encoded).decode("ascii").rstrip("=")
+
+
+def _search_cursor_index(cursor: str | None, fingerprint: str, candidate_count: int) -> int | None:
+    if cursor is None:
+        return 0
+    if not isinstance(cursor, str) or len(cursor) > 512 or not re.fullmatch(r"[A-Za-z0-9_-]+", cursor):
+        return None
+    try:
+        padded = cursor + "=" * (-len(cursor) % 4)
+        value = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
+    except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    index = value.get("index") if isinstance(value, dict) else None
+    if (
+        not isinstance(index, int)
+        or isinstance(index, bool)
+        or index < 0
+        or index > candidate_count
+        or value.get("fingerprint") != fingerprint
+    ):
+        return None
+    return index
+
+
+def _search_snippet(text: str, hit_start: int, query_length: int, context_chars: int) -> dict:
+    left_context = max(0, context_chars - min(query_length, context_chars)) // 2
+    start = max(0, hit_start - left_context)
+    end = min(len(text), start + context_chars)
+    if end - start < context_chars:
+        start = max(0, end - context_chars)
+
+    if start and start < len(text) and _continues_thai_combining_sequence(text[:start], text[start:]):
+        while start < end and unicodedata.category(text[start]).startswith("M"):
+            start += 1
+    if end < len(text) and _continues_thai_combining_sequence(text[start:end], text[end:]):
+        while end > start and unicodedata.category(text[end - 1]).startswith("M"):
+            end -= 1
+        if end > start and 0x0E00 <= ord(text[end - 1]) <= 0x0E7F:
+            end -= 1
+
+    return {
+        "line_no": text.count("\n", 0, hit_start) + 1,
+        "snippet": text[start:end],
+        "truncated": start > 0 or end < len(text),
+        "truncation_label": "snippet truncated" if start > 0 or end < len(text) else None,
+    }
 
 
 async def _fetch_segment_source(job_id: str) -> tuple[dict | None, dict | None, dict | None]:
@@ -1002,107 +1066,269 @@ async def list_jobs(group: str = "", filename_contains: str = "") -> dict:
 
 
 @mcp.tool()
-def search_transcripts(query: str, group: str = "", max_results: int = 15, context_lines: int = 1) -> dict:
-    """Search completed interview filenames, titles, job IDs, and transcript text.
+def search_transcripts(
+    query: str,
+    group: str = "",
+    job_ids: list[str] | None = None,
+    all_groups: bool = False,
+    max_results: int = 5,
+    context_chars: int = 160,
+    snippets_per_hit: int = 1,
+    cursor: str | None = None,
+) -> dict:
+    """Search transcript text only within an explicitly selected scope.
 
-    Use this for BOTH known interview identifiers (for example arint008) and
-    topics mentioned in interviews. Matching is case-insensitive substring
-    matching, not regex. Filename/title/ID matches do not require the query
-    to appear in the spoken transcript.
+    Matching is case-insensitive substring matching, not regex. Use
+    list_jobs() for filename or identifier lookups. A group or non-empty
+    job_ids list scopes the search; collection-wide searching requires
+    all_groups=True. Results contain bounded plaintext snippets, not timing;
+    use read_transcript_segments(job_id) afterward for timestamp-aware retrieval.
 
-    Returns matching jobs, matched_fields, transcript hit_count, and up to
-    five sample_hits with surrounding context. hit_count counts only text
-    matches; metadata-only matches have hit_count=0 and sample_hits=[].
-    After finding a match, use read_transcript_segments(job_id) for timed,
-    timestamp-aware retrieval. read_transcript_chunk(job_id) is a legacy
-    plaintext character-offset interface.
+    Pages contain at most 5 matching jobs by default (maximum 10), with one
+    snippet per job by default (maximum 2). Snippets default to 160 characters
+    (maximum 300). Each call reads at most 50 transcripts and approximately
+    50 MiB of source text. Pass next_cursor unchanged to continue.
 
     Args:
-        query: Non-empty filename fragment, interview code, keyword, or phrase.
-        group: Optional case-insensitive exact group filter.
-        max_results: Maximum matching jobs returned; must be positive.
-        context_lines: Non-negative context lines before and after text hits.
+        query: Non-empty keyword or phrase to find in transcript text.
+        group: Optional case-insensitive exact group scope.
+        job_ids: Optional non-empty list restricting the search to these IDs.
+        all_groups: Explicitly opt in to collection-wide searching.
+        max_results: Matching jobs per page, clamped to 1–10 (default 5).
+        context_chars: Maximum snippet text length, clamped to 1–300 (default 160).
+        snippets_per_hit: Snippets returned per job, clamped to 1–2 (default 1).
+        cursor: Opaque continuation token returned as next_cursor.
     """
     query = (query or "").strip()
     if not query:
         return {"error": "query must be a non-empty keyword or phrase."}
-    if max_results < 1 or context_lines < 0:
-        return {"error": "max_results must be positive; context_lines must be non-negative."}
-    if not OUTPUTS_DIR.exists():
-        return {"count": 0, "matches": [], "note": f"outputs dir not found: {OUTPUTS_DIR}"}
+    if not isinstance(group, str):
+        return {"error": "group must be a string."}
+    if not isinstance(all_groups, bool):
+        return {"error": "all_groups must be a boolean."}
+    group_norm = group.strip().lower() or None
+    if job_ids is not None:
+        if not isinstance(job_ids, list) or any(not isinstance(job_id, str) or not job_id.strip() for job_id in job_ids):
+            return {"error": "job_ids must be a list of non-empty job IDs."}
+        job_ids = list(dict.fromkeys(job_id.strip() for job_id in job_ids))
+        if not job_ids:
+            job_ids = None
+    if not group_norm and not job_ids and not all_groups:
+        return {
+            "error": "Search scope is required. Use list_groups()/list_jobs(), pass a group or job_ids, or deliberately set all_groups=true."
+        }
+    for name, value in (("max_results", max_results), ("context_chars", context_chars), ("snippets_per_hit", snippets_per_hit)):
+        if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+            return {"error": f"{name} must be a positive integer."}
+    max_results = min(max_results, 10)
+    context_chars = min(context_chars, 300)
+    snippets_per_hit = min(snippets_per_hit, 2)
 
-    group_norm = group.strip().lower() if group else None
-    needle = query.lower()
-    jobs_by_id = {j.get("id"): j for j in _load_jobs_index() if j.get("id")}
+    scope = {
+        "group_filter": group.strip() or None,
+        "job_ids_filter": job_ids,
+        "all_groups": all_groups,
+    }
+    cursor_context = {
+        "query": query.lower(),
+        **scope,
+        "max_results": max_results,
+        "context_chars": context_chars,
+        "snippets_per_hit": snippets_per_hit,
+    }
+    fingerprint = hashlib.sha256(
+        json.dumps(cursor_context, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()[:24]
 
-    # Search group directories directly (cheaper than opening every .txt when
-    # a group filter narrows the directory scan).
-    group_dirs = (
-        [d for d in OUTPUTS_DIR.iterdir() if d.is_dir() and d.name.strip().lower() == group_norm]
-        if group_norm is not None
-        else [d for d in OUTPUTS_DIR.iterdir() if d.is_dir()]
-    )
+    group_dirs = []
+    if OUTPUTS_DIR.exists():
+        group_dirs = [
+            directory for directory in OUTPUTS_DIR.iterdir()
+            if directory.is_dir() and (not group_norm or directory.name.strip().lower() == group_norm)
+        ]
+    candidates = []
+    if job_ids:
+        for group_dir in sorted(group_dirs):
+            for job_id in job_ids:
+                job_dir = group_dir / job_id
+                if job_dir.is_dir():
+                    txt_files = sorted(job_dir.glob("*.txt"))
+                    if txt_files:
+                        candidates.append((group_dir, job_dir, txt_files[0]))
+    else:
+        for group_dir in sorted(group_dirs):
+            for job_dir in sorted(group_dir.iterdir()):
+                if job_dir.is_dir():
+                    txt_files = sorted(job_dir.glob("*.txt"))
+                    if txt_files:
+                        candidates.append((group_dir, job_dir, txt_files[0]))
+
+    start_index = _search_cursor_index(cursor, fingerprint, len(candidates))
+    if start_index is None:
+        return {"error": "invalid_cursor"}
+    jobs_by_id = {
+        item.get("id"): item
+        for item in _load_jobs_index()
+        if isinstance(item, dict) and item.get("id")
+    }
 
     matches: list[dict] = []
-    scanned = 0
-    for gdir in sorted(group_dirs):
-        for job_dir in sorted(gdir.iterdir()):
-            if not job_dir.is_dir():
-                continue
-            txt_files = list(job_dir.glob("*.txt"))
-            if not txt_files:
-                continue
-            scanned += 1
-            job_id = job_dir.name
-            meta = jobs_by_id.get(job_id, {})
-            metadata = {
-                "filename": meta.get("filename"),
-                "title": meta.get("title"),
-                "job_id": job_id,
-                "transcript_filename": txt_files[0].name,
-            }
-            matched_fields = [
-                field for field, value in metadata.items()
-                if value is not None and needle in str(value).lower()
-            ]
-            try:
-                lines = txt_files[0].read_text(encoding="utf-8", errors="replace").splitlines()
-            except OSError:
-                lines = []
-            hits = []
-            for i, line in enumerate(lines):
-                if needle in line.lower():
-                    lo = max(0, i - context_lines)
-                    hi = min(len(lines), i + context_lines + 1)
-                    hits.append({
-                        "line_no": i + 1,
-                        "context": "\n".join(lines[lo:hi]).strip(),
-                    })
-            if hits:
-                matched_fields.append("content")
-            if matched_fields:
-                matches.append({
-                    "job_id": job_id,
-                    "filename": meta.get("filename") or txt_files[0].name,
-                    "title": meta.get("title"),
-                    "matched_fields": matched_fields,
-                    "group": meta.get("group", gdir.name),
-                    "hit_count": len(hits),
-                    "sample_hits": hits[:5],
-                })
-            if len(matches) >= max_results:
-                break
-        if len(matches) >= max_results:
+    match_indices: list[int] = []
+    transcripts_scanned = 0
+    source_bytes_read = 0
+    index = start_index
+    stop_reason = None
+    search_complete = True
+    has_more = False
+    next_cursor = None
+    needle = query.lower()
+
+    def envelope() -> dict:
+        return _search_response({
+            "query": query,
+            **scope,
+            "transcripts_scanned": transcripts_scanned,
+            "source_bytes_read": source_bytes_read,
+            "count": len(matches),
+            "matches": matches,
+            "has_more": has_more,
+            "next_cursor": next_cursor,
+            "search_complete": search_complete,
+            **({"stop_reason": stop_reason} if stop_reason else {}),
+            "note": "Plaintext search has no timing; use read_transcript_segments(job_id) for timestamp-aware retrieval.",
+        })
+
+    def continuation(at: int) -> str | None:
+        return _search_cursor(at, fingerprint) if at < len(candidates) else None
+
+    if _response_size(envelope()) > MAX_SEARCH_RESPONSE_BYTES:
+        return _search_response({"error": "search_scope_exceeds_response_limit"})
+
+    while index < len(candidates):
+        if transcripts_scanned >= MAX_SEARCH_TRANSCRIPTS or source_bytes_read >= MAX_SEARCH_SOURCE_BYTES:
+            search_complete = False
+            stop_reason = "execution_budget"
+            has_more = True
+            next_cursor = _search_cursor(index, fingerprint)
             break
 
-    return {
-        "query": query,
-        "group_filter": group or None,
-        "transcripts_scanned": scanned,
-        "count": len(matches),
-        "matches": matches,
-        "note": "Use read_transcript_segments(job_id) on a match for timestamp-aware retrieval; read_transcript_chunk(job_id) is legacy plaintext only.",
-    }
+        group_dir, job_dir, transcript_path = candidates[index]
+        try:
+            file_size = transcript_path.stat().st_size
+        except OSError:
+            transcripts_scanned += 1
+            search_complete = False
+            stop_reason = "transcript_read_error"
+            has_more = True
+            next_cursor = _search_cursor(index, fingerprint)
+            break
+        remaining_bytes = MAX_SEARCH_SOURCE_BYTES - source_bytes_read
+        if file_size > remaining_bytes:
+            search_complete = False
+            stop_reason = "execution_budget"
+            has_more = True
+            next_cursor = _search_cursor(index, fingerprint)
+            break
+        try:
+            raw_text = transcript_path.read_bytes()
+        except OSError:
+            transcripts_scanned += 1
+            search_complete = False
+            stop_reason = "transcript_read_error"
+            has_more = True
+            next_cursor = _search_cursor(index, fingerprint)
+            break
+        transcripts_scanned += 1
+        source_bytes_read += len(raw_text)
+        text = raw_text.decode("utf-8", errors="replace")
+        hit_starts = [
+            match.start()
+            for match in re.finditer(re.escape(query), text, flags=re.IGNORECASE)
+        ]
+        if hit_starts:
+            if len(matches) >= max_results:
+                search_complete = False
+                stop_reason = "page_full"
+                has_more = True
+                next_cursor = _search_cursor(index, fingerprint)
+                break
+            metadata = jobs_by_id.get(job_dir.name, {})
+            hit_count = len(hit_starts)
+            record = {
+                "job_id": job_dir.name,
+                "filename": metadata.get("filename") or transcript_path.name,
+                "title": metadata.get("title"),
+                "group": metadata.get("group") or group_dir.name,
+                "hit_count": hit_count,
+                "sample_hits": [
+                    _search_snippet(text, hit_start, len(query), context_chars)
+                    for hit_start in hit_starts[:snippets_per_hit]
+                ],
+            }
+            matches.append(record)
+            match_indices.append(index)
+            trial = envelope()
+            if _response_size(trial) > MAX_SEARCH_RESPONSE_BYTES:
+                matches.pop()
+                match_indices.pop()
+                single_hit = _search_response({
+                    "query": query,
+                    **scope,
+                    "transcripts_scanned": transcripts_scanned,
+                    "source_bytes_read": source_bytes_read,
+                    "count": 1,
+                    "matches": [record],
+                    "has_more": False,
+                    "next_cursor": None,
+                    "search_complete": True,
+                })
+                if _response_size(single_hit) > MAX_SEARCH_RESPONSE_BYTES:
+                    error_result = _search_response({
+                        "error": "hit_exceeds_response_limit",
+                        "oversized_hit": True,
+                        "job_id": job_dir.name,
+                        **scope,
+                        "transcripts_scanned": transcripts_scanned,
+                        "source_bytes_read": source_bytes_read,
+                        "count": len(matches),
+                        "matches": matches,
+                        "has_more": index + 1 < len(candidates),
+                        "next_cursor": continuation(index + 1),
+                        "search_complete": index + 1 >= len(candidates),
+                    })
+                    if _response_size(error_result) > MAX_SEARCH_RESPONSE_BYTES:
+                        error_result = _search_response({
+                            "error": "hit_exceeds_response_limit",
+                            "oversized_hit": True,
+                            "has_more": index + 1 < len(candidates),
+                            "next_cursor": continuation(index + 1),
+                            "search_complete": index + 1 >= len(candidates),
+                        })
+                    return error_result
+                search_complete = False
+                stop_reason = "response_budget"
+                has_more = True
+                next_cursor = _search_cursor(index, fingerprint)
+                return envelope()
+        index += 1
+
+    if index >= len(candidates):
+        search_complete = True
+        has_more = False
+        next_cursor = None
+    result = envelope()
+    if _response_size(result) > MAX_SEARCH_RESPONSE_BYTES:
+        if matches:
+            matches.pop()
+            resume_index = match_indices.pop()
+            search_complete = False
+            stop_reason = "response_budget"
+            has_more = True
+            next_cursor = _search_cursor(resume_index, fingerprint)
+            result = envelope()
+        if _response_size(result) > MAX_SEARCH_RESPONSE_BYTES:
+            return _search_response({"error": "response_exceeds_limit"})
+    return result
 
 
 @mcp.tool()

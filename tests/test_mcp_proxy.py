@@ -576,3 +576,194 @@ def test_get_job_does_not_treat_unknown_status_as_done(fake_http):
     assert out["status"] == "unknown"
     assert out["job_status"] == "complete-ish"
     assert len(fake_http.requests) == 1
+
+
+def _write_search_transcript(root, group, job_id, text, filename="interview.txt"):
+    transcript = root / group / job_id / filename
+    transcript.parent.mkdir(parents=True, exist_ok=True)
+    transcript.write_text(text, encoding="utf-8")
+    return transcript
+
+
+def test_search_transcripts_requires_explicit_scope(tmp_path, monkeypatch):
+    monkeypatch.setattr(mcp_proxy, "OUTPUTS_DIR", tmp_path)
+
+    result = mcp_proxy.search_transcripts("term")
+
+    assert "list_groups()/list_jobs()" in result["error"]
+    assert "all_groups=true" in result["error"]
+
+
+def test_search_transcripts_scopes_by_group_and_job_ids(tmp_path, monkeypatch):
+    monkeypatch.setattr(mcp_proxy, "OUTPUTS_DIR", tmp_path)
+    _write_search_transcript(tmp_path, "Alpha", "job-a", "needle")
+    _write_search_transcript(tmp_path, "Beta", "job-b", "needle")
+    _write_search_transcript(tmp_path, "Beta", "job-c", "needle")
+
+    group_result = mcp_proxy.search_transcripts("needle", group="alpha")
+    ids_result = mcp_proxy.search_transcripts("needle", job_ids=["job-c"])
+    all_result = mcp_proxy.search_transcripts("needle", all_groups=True)
+
+    assert [item["job_id"] for item in group_result["matches"]] == ["job-a"]
+    assert group_result["group_filter"] == "alpha"
+    assert [item["job_id"] for item in ids_result["matches"]] == ["job-c"]
+    assert ids_result["job_ids_filter"] == ["job-c"]
+    assert {item["job_id"] for item in all_result["matches"]} == {"job-a", "job-b", "job-c"}
+
+
+def test_search_transcripts_matches_content_not_metadata(tmp_path, monkeypatch):
+    monkeypatch.setattr(mcp_proxy, "OUTPUTS_DIR", tmp_path)
+    _write_search_transcript(tmp_path, "ARINT", "arint008", "ordinary interview words")
+    monkeypatch.setattr(mcp_proxy, "_load_jobs_index", lambda: [{
+        "id": "arint008", "filename": "needle.mp3", "title": "needle",
+    }])
+
+    result = mcp_proxy.search_transcripts("needle", group="ARINT")
+
+    assert result["count"] == 0
+    assert result["transcripts_scanned"] == 1
+
+
+def test_search_transcripts_bounded_pages_have_no_omissions_or_duplicates(tmp_path, monkeypatch):
+    monkeypatch.setattr(mcp_proxy, "OUTPUTS_DIR", tmp_path)
+    expected_ids = [f"job-{i:02}" for i in range(12)]
+    for job_id in expected_ids:
+        _write_search_transcript(tmp_path, "Group", job_id, ("long text " * 400) + "common-term")
+
+    returned = []
+    cursor = None
+    pages = []
+    while True:
+        page = mcp_proxy.search_transcripts(
+            "common-term",
+            group="Group",
+            max_results=3,
+            context_chars=80,
+            cursor=cursor,
+        )
+        pages.append(page)
+        assert page["response_bytes"] == mcp_proxy._response_size(page)
+        assert page["response_bytes"] <= mcp_proxy.MAX_SEARCH_RESPONSE_BYTES
+        assert len(page["matches"]) <= 3
+        assert all(len(hit["snippet"]) <= 80 for item in page["matches"] for hit in item["sample_hits"])
+        assert all(len(item["sample_hits"]) == 1 for item in page["matches"])
+        returned.extend(item["job_id"] for item in page["matches"])
+        if not page["has_more"]:
+            break
+        cursor = page["next_cursor"]
+
+    assert len(pages) > 1
+    assert returned == expected_ids
+    assert pages[-1]["search_complete"] is True
+    assert len(set(returned)) == len(expected_ids)
+
+
+def test_search_transcripts_clamps_and_labels_truncated_snippets(tmp_path, monkeypatch):
+    monkeypatch.setattr(mcp_proxy, "OUTPUTS_DIR", tmp_path)
+    for i in range(11):
+        _write_search_transcript(
+            tmp_path, "Group", f"job-{i:02}", ("x" * 400) + "needle" + ("y" * 400) + "needle"
+        )
+
+    result = mcp_proxy.search_transcripts(
+        "needle", group="Group", max_results=500, context_chars=1000, snippets_per_hit=10
+    )
+    snippet = result["matches"][0]["sample_hits"][0]
+
+    assert len(result["matches"]) == 10
+    assert len(result["matches"][0]["sample_hits"]) == 2
+    assert len(snippet["snippet"]) == 300
+    assert snippet["truncated"] is True
+    assert snippet["truncation_label"] == "snippet truncated"
+
+
+@pytest.mark.parametrize(
+    ("text", "query", "context_chars"),
+    [
+        ("ก\u0e34xzzz", "x", 3),
+        ("xก\u0e34z", "x", 2),
+    ],
+)
+def test_search_transcripts_snippets_preserve_thai_combining_sequences(
+    tmp_path, monkeypatch, text, query, context_chars
+):
+    monkeypatch.setattr(mcp_proxy, "OUTPUTS_DIR", tmp_path)
+    _write_search_transcript(tmp_path, "Thai", "job-1", text)
+
+    result = mcp_proxy.search_transcripts(
+        query, group="Thai", context_chars=context_chars
+    )
+    snippet = result["matches"][0]["sample_hits"][0]["snippet"]
+
+    assert snippet.startswith("x")
+    assert not snippet.startswith("\u0e34")
+    assert not snippet.endswith("ก")
+
+
+def test_search_transcripts_execution_cap_discloses_partial_scan(tmp_path, monkeypatch):
+    monkeypatch.setattr(mcp_proxy, "OUTPUTS_DIR", tmp_path)
+    monkeypatch.setattr(mcp_proxy, "MAX_SEARCH_TRANSCRIPTS", 2)
+    for i in range(3):
+        _write_search_transcript(tmp_path, "Group", f"job-{i}", "needle")
+
+    first = mcp_proxy.search_transcripts("needle", group="Group", max_results=5)
+    second = mcp_proxy.search_transcripts(
+        "needle", group="Group", max_results=5, cursor=first["next_cursor"]
+    )
+
+    assert first["search_complete"] is False
+    assert first["stop_reason"] == "execution_budget"
+    assert first["transcripts_scanned"] == 2
+    assert first["has_more"] is True
+    assert first["next_cursor"]
+    assert second["search_complete"] is True
+    assert "stop_reason" not in second
+
+
+def test_search_transcripts_source_byte_cap_does_not_read_partial_transcript(tmp_path, monkeypatch):
+    monkeypatch.setattr(mcp_proxy, "OUTPUTS_DIR", tmp_path)
+    monkeypatch.setattr(mcp_proxy, "MAX_SEARCH_SOURCE_BYTES", 4)
+    _write_search_transcript(tmp_path, "Group", "job-1", "needle")
+
+    result = mcp_proxy.search_transcripts("needle", group="Group")
+
+    assert result["search_complete"] is False
+    assert result["stop_reason"] == "execution_budget"
+    assert result["transcripts_scanned"] == 0
+    assert result["source_bytes_read"] == 0
+    assert result["next_cursor"]
+
+
+def test_search_transcripts_read_error_is_not_reported_as_complete(tmp_path, monkeypatch):
+    monkeypatch.setattr(mcp_proxy, "OUTPUTS_DIR", tmp_path)
+    transcript = _write_search_transcript(tmp_path, "Group", "job-1", "needle")
+    original_read_bytes = Path.read_bytes
+
+    def fail_read(path):
+        if path == transcript:
+            raise OSError("synthetic read failure")
+        return original_read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", fail_read)
+
+    result = mcp_proxy.search_transcripts("needle", group="Group")
+
+    assert result["search_complete"] is False
+    assert result["stop_reason"] == "transcript_read_error"
+    assert result["has_more"] is True
+    assert result["next_cursor"]
+
+
+def test_search_transcripts_oversized_single_hit_is_explicit(tmp_path, monkeypatch):
+    monkeypatch.setattr(mcp_proxy, "OUTPUTS_DIR", tmp_path)
+    monkeypatch.setattr(mcp_proxy, "MAX_SEARCH_RESPONSE_BYTES", 1024)
+    _write_search_transcript(tmp_path, "Group", "job-1", "needle")
+    monkeypatch.setattr(mcp_proxy, "_load_jobs_index", lambda: [{
+        "id": "job-1", "filename": "f" * 2000,
+    }])
+
+    result = mcp_proxy.search_transcripts("needle", group="Group")
+
+    assert result["error"] == "hit_exceeds_response_limit"
+    assert result["oversized_hit"] is True
+    assert mcp_proxy._response_size(result) <= 1024
