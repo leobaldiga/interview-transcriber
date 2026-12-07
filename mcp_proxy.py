@@ -1,6 +1,6 @@
 """
 whisper-mcp proxy — exposes the Interview Transcriber app (FastAPI on :8765)
-to Gemma / Open WebUI as an MCP (Streamable HTTP) tool server.
+to LLM clients as an MCP (Streamable HTTP) tool server.
 
 This is a thin proxy: it owns no models and does no GPU work. It discovers
 audio files in the app's uploads/ dir, submits transcription jobs through the
@@ -8,9 +8,9 @@ app's existing /api/transcribe endpoint (so outputs land in
 outputs/<group>/<job_id>/ exactly as the web UI produces them), polls job
 status, and returns transcript content for completed jobs.
 
-Transport: Streamable HTTP at /mcp on port 8002 (matches the SearXNG MCP
-pattern already used in the gemma-stack Open WebUI setup). Note: with mcp >= 1.28
-the endpoint is /mcp (NO trailing slash) — /mcp/ 307-redirects to /mcp.
+Transport: Streamable HTTP at /mcp on port 8002 (same as any Streamable HTTP
+MCP server). Note: with mcp >= 1.28 the endpoint is /mcp (NO trailing slash) —
+/mcp/ 307-redirects to /mcp.
 
 Run:
     ./.venv/bin/pip install -r requirements-mcp.txt
@@ -95,7 +95,7 @@ WHISPER_MODELS: list[dict[str, Any]] = [
         "vram_gb": "~1.5-2.5",
         "speed": "~8x realtime on RTX 3060",
         "accuracy": "Near large-v3; ~3-4% WER",
-        "note": "App default. Best co-resident choice alongside Gemma (low VRAM, fast).",
+        "note": "App default. Best co-resident choice alongside a locally hosted LLM (low VRAM, fast).",
     },
     {
         "model": "large-v3",
@@ -103,7 +103,7 @@ WHISPER_MODELS: list[dict[str, Any]] = [
         "vram_gb": "~2.5-3.5",
         "speed": "~8x realtime on RTX 3060",
         "accuracy": "Best (~2.7% WER)",
-        "note": "Max accuracy. Use when Gemma is idle or VRAM headroom is ample.",
+        "note": "Max accuracy. Use when the co-resident LLM is idle or VRAM headroom is ample.",
     },
     {
         "model": "large-v2",
@@ -135,7 +135,7 @@ WHISPER_MODELS: list[dict[str, Any]] = [
         "vram_gb": "~1.0",
         "speed": "~4x realtime",
         "accuracy": "Good for clean audio / drafts",
-        "note": "Very light; useful when Gemma is fully loaded.",
+        "note": "Very light; useful when VRAM is very tight.",
     },
     # Thai-specific models referenced by app.py (process_job _th_models set)
     {
@@ -1759,9 +1759,8 @@ def read_transcript_chunk(
 
 
 # --- Run as Streamable HTTP at /mcp (no trailing slash) ----------------------
-# Matches the SearXNG MCP pattern Open WebUI already consumes:
-#   Admin Panel -> Settings -> External Tools -> + -> Type: MCP (Streamable HTTP)
-#   URL: http://<storm1-tailscale-ip>:8002/mcp   (NO trailing slash with mcp >= 1.28;
+# MCP client setup (Streamable HTTP):
+#   URL: http://YOUR_HOST:8002/mcp   (NO trailing slash with mcp >= 1.28;
 #   /mcp/ 307-redirects to /mcp and drops the POST body)
 
 def _make_app():
