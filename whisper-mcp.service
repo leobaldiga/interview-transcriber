@@ -1,8 +1,8 @@
-# whisper-mcp proxy — systemd user service for storm1
+# whisper-mcp proxy — systemd service unit (user or system)
 # Exposes the Interview Transcriber app (:8765) as an MCP Streamable HTTP
 # endpoint at :8002/mcp (no trailing slash) for MCP clients.
 #
-# Install (as your user, not root):
+# Install — option 1: user unit (as your user, not root):
 #   mkdir -p ~/.config/systemd/user
 #   cp whisper-mcp.service ~/.config/systemd/user/
 #   # edit the paths below to match your interview-transcriber checkout
@@ -13,8 +13,17 @@
 # Enable lingering so the service runs when you're not SSH'd in:
 #   sudo loginctl enable-linger $USER
 #
-# Logs:
-#   journalctl --user -u whisper-mcp -f
+#   Logs: journalctl --user -u whisper-mcp -f
+#
+# Install — option 2: system unit (reference deployment uses this):
+#   sudo cp whisper-mcp.service /etc/systemd/system/
+#   # edit the paths below; use absolute paths, since %h expands to the
+#   # invoking user's home only for user units (under a system unit it is root's)
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now whisper-mcp
+#   sudo systemctl status whisper-mcp
+#
+#   Logs: journalctl -u whisper-mcp -f
 
 [Unit]
 Description=whisper-mcp proxy (MCP for Interview Transcriber)
