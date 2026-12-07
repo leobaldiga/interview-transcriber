@@ -64,16 +64,18 @@ MAX_SEARCH_SOURCE_BYTES = 50 * 1024 * 1024
 
 # Host header values the Streamable HTTP transport will accept (DNS-rebinding
 # protection rejects anything not listed; no "*" wildcard, only exact matches
-# and "host:*" port patterns). Defaults cover the Docker service name used by
-# open-webui, host.docker.internal, localhost, and the storm1 tailscale IP.
-# Override via comma-separated MCP_ALLOWED_HOSTS.
+# and "host:*" port patterns). The default covers localhost-family host headers
+# plus the usual Docker client routes (the open-webui service name and
+# host.docker.internal). Operators whose clients send a LAN or VPN address, or a
+# DNS name, allow those host headers via MCP_ALLOWED_HOSTS.
+# Override via comma-separated MCP_ALLOWED_HOSTS; setting it REPLACES the
+# default list entirely, so include every host header clients may send.
 _DEFAULT_ALLOWED_HOSTS = [
     "whisper-mcp:*",
     "host.docker.internal:*",
     "localhost:*",
     "127.0.0.1:*",
     "[::1]:*",
-    "100.98.84.83:*",
 ]
 _allowed_hosts = (
     [h.strip() for h in os.getenv("MCP_ALLOWED_HOSTS", "").split(",") if h.strip()]

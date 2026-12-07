@@ -179,6 +179,7 @@ The `.txt`/`.srt`/`.json` also land on disk at
 | `OUTPUTS_DIR` | `<TRANSCRIBER_DIR>/outputs` | Read `jobs.json` for transcribed-flag |
 | `PORT` | `8002` | MCP listen port |
 | `HOST` | `0.0.0.0` | Bind address; choose an interface reachable from your clients |
+| `MCP_ALLOWED_HOSTS` | `whisper-mcp:*`, `host.docker.internal:*`, `localhost:*`, `127.0.0.1:*`, `[::1]:*` | Comma-separated `host[:port]` entries for the Streamable HTTP Host-header allowlist (DNS-rebinding protection). Setting it REPLACES the default list entirely, so include every host header your clients may send (for example your LAN or VPN address or a DNS name). |
 | `VRAM_WARN_MB` | `2048` | Free-VRAM threshold for the non-blocking warning |
 | `MAX_TRANSCRIPT_CHARS` | `4000` | Truncate plaintext preview in `get_job` response |
 
