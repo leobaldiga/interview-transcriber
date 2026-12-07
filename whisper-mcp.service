@@ -1,6 +1,6 @@
 # whisper-mcp proxy — systemd user service for storm1
 # Exposes the Interview Transcriber app (:8765) as an MCP Streamable HTTP
-# endpoint at :8002/mcp (no trailing slash) for Gemma / Open WebUI.
+# endpoint at :8002/mcp (no trailing slash) for MCP clients.
 #
 # Install (as your user, not root):
 #   mkdir -p ~/.config/systemd/user

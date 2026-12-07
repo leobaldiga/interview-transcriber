@@ -20,7 +20,7 @@ body.
 | `requirements-mcp.txt` | `mcp` + `httpx` + `uvicorn` (installed into the app's `.venv`) |
 | `whisper-mcp.service` | systemd user unit for storm1 |
 
-## Tools exposed to Gemma
+## Tools exposed to MCP clients
 
 - **`list_whisper_models()`** — model table with VRAM/speed/accuracy (int8/CUDA
   footprints). The transcribe tool enforces choosing one.
@@ -28,7 +28,7 @@ body.
   size, duration, whether already transcribed, and timestamped JSON availability.
 - **`transcribe_audio(audio_path, whisper_model, language?, num_speakers?, group?)`**
   — **required** `whisper_model`. If empty/invalid, returns the model list and
-  tells Gemma to ask you first. Pre-flight VRAM warn (non-blocking). Submits via
+  tells the LLM client to ask you first. Pre-flight VRAM warn (non-blocking). Submits via
   the app's multipart `/api/transcribe`; returns `{job_id, status:"queued"}`.
 - **`get_job(job_id, include_preview=false)`** — poll until `done`; by default,
   returns status and metadata only, without fetching transcript content. Use
@@ -131,7 +131,7 @@ You should get `200` with a JSON-RPC `result` whose `serverInfo.name` is
 `"interview-transcriber"` (SSE-framed, plus an `mcp-session-id` header). If you
 get a `307`, you used `/mcp/` (trailing slash) — drop it and use `/mcp`.
 
-## Using it from a Gemma chat
+## Using it from an MCP client chat
 
 Drop a file into the app's uploads dir:
 
@@ -139,26 +139,26 @@ Drop a file into the app's uploads dir:
 cp /path/to/interview.mp3 ~/interview-transcriber/uploads/
 ```
 
-Then in Open WebUI, with the Whisper tool enabled, ask Gemma:
+Then in Open WebUI, with the Whisper tool enabled, ask the LLM client:
 
 > Transcribe `20260401_ARINT003.mp3` (Thai, 2 speakers) and summarize the themes.
 
-Gemma will: ask which model (or you tell it `large-v3-turbo`), call
+The LLM client will: ask which model (or you tell it `large-v3-turbo`), call
 `transcribe_audio`, poll `get_job` until done, then read the returned transcript.
 The `.txt`/`.srt`/`.json` also land on disk at
 `~/interview-transcriber/outputs/MCP/<job_id>/`.
 
-## Hardware notes (shared 12 GB VRAM with Gemma)
+## Hardware notes (co-resident LLM inference on the same GPU)
 
 - The app already serializes GPU jobs via its async `_job_queue` and releases
   VRAM after each job (whisper + pyannote run as subprocesses that exit per job).
   **The proxy adds no GPU work and no second lock** — it only enqueues. Safe
-  alongside Gemma by design.
+  alongside a co-resident LLM on the same GPU by design.
 - `transcribe_audio` returns the live VRAM reading (via `/api/vram`) and, if free
   VRAM < `VRAM_WARN_MB` (default 2048 MiB), a non-blocking warning suggesting a
-  lighter model or waiting for Gemma to idle.
+  lighter model or waiting for the co-resident LLM to idle.
 - Default `large-v3-turbo` (int8 ~1.5–2.5 GB) is the right co-resident choice.
-  Use `large-v3` (int8 ~2.5–3.5 GB) for max accuracy when Gemma is idle.
+  Use `large-v3` (int8 ~2.5–3.5 GB) for max accuracy when the co-resident LLM is idle.
 
 ## Configuration (env vars)
 
