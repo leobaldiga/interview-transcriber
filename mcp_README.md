@@ -30,8 +30,10 @@ body.
   — **required** `whisper_model`. If empty/invalid, returns the model list and
   tells Gemma to ask you first. Pre-flight VRAM warn (non-blocking). Submits via
   the app's multipart `/api/transcribe`; returns `{job_id, status:"queued"}`.
-- **`get_job(job_id)`** — poll until `done`; returns the diarized transcript
-  (truncated, with a bounded timestamped preview when JSON is available) +
+- **`get_job(job_id, include_preview=false)`** — poll until `done`; by default,
+  returns status and metadata only, without fetching transcript content. Use
+  `read_transcript_segments` for timed transcript text. Set `include_preview`
+  to `true` for the legacy bounded plaintext and timestamped previews, plus
   `txt/srt/json` paths.
 - **`read_transcript_segments(job_id, start_s?, end_s?, cursor?, max_segments?, include_words?)`**
   — preferred read-only, timestamp-aware transcript retrieval. It fetches the
@@ -56,8 +58,11 @@ body.
 - **`read_transcript_chunk(job_id, start_char, max_chars?)`** — legacy plaintext
   retrieval by zero-based character offsets, not audio time. Keep it for
   compatibility; use `read_transcript_segments` for timed retrieval.
-- **`list_jobs()`** — lightweight job list (no transcript bodies), including
-  whether timestamped JSON is listed for each job.
+- **`list_jobs(group?, filename_contains?, limit=5, cursor?)`** — lightweight
+  job metadata only, including whether timestamped JSON is listed. Results are
+  ordered by `created_at` then `id`, ascending. Limits are clamped to 1–20 and
+  each response is capped at 8192 UTF-8 bytes. Continue with the opaque
+  `next_cursor` unchanged; a cursor is valid only for the same filters.
 
 `list_audio_files`, `search_transcripts`, and `get_job` also direct callers to
 `read_transcript_segments` for the preferred timed route. Transcript search is
