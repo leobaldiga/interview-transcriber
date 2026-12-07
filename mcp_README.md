@@ -7,8 +7,8 @@ it discovers files, submits jobs through the app's existing queue, polls status,
 and returns transcript content. Outputs land in `outputs/<group>/<job_id>/` exactly
 as the web UI produces them.
 
-This mirrors the SearXNG MCP pattern already in your `~/gemma-stack` Open WebUI
-setup: Streamable HTTP at `/mcp`. **Note:** with `mcp >= 1.28` the endpoint is
+This is a standard Streamable HTTP MCP server at `/mcp`, so any Streamable HTTP
+MCP client can connect. **Note:** with `mcp >= 1.28` the endpoint is
 `/mcp` (NO trailing slash) — `/mcp/` 307-redirects to `/mcp` and drops the POST
 body.
 
@@ -18,7 +18,7 @@ body.
 |------|---------|
 | `mcp_proxy.py` | FastMCP server, `httpx` client to `:8765` |
 | `requirements-mcp.txt` | `mcp` + `httpx` + `uvicorn` (installed into the app's `.venv`) |
-| `whisper-mcp.service` | systemd user unit for storm1 |
+| `whisper-mcp.service` | systemd service unit (user or system) |
 
 ## Tools exposed to MCP clients
 
@@ -86,22 +86,31 @@ cd ~/interview-transcriber
 ./.venv/bin/pip install -r requirements-mcp.txt
 ```
 
-## Private MCP service
+## Example deployment (private research network)
 
-The private deployment uses the repository `.venv` and serves MCP on
-`172.21.0.1:8002`. An operator deploying proxy changes should update the
-operator-managed service code and restart **only**
-`whisper-mcp-private.service`; the transcription app does not need restarting.
-See [Deploying timestamped retrieval](#deploying-timestamped-retrieval) for the
+As an example, a private deployment may use the repository `.venv` and bind MCP
+on `172.21.0.1:8002`; that address is an example bind address, not a
+requirement — choose any address and port that your clients can reach. An
+operator deploying proxy changes in that deployment should update the
+operator-managed service code and restart **only** `whisper-mcp-private.service`
+(the operator's own deployment unit name; yours may differ); the transcription
+app does not need restarting. See [Deploying timestamped retrieval](#deploying-timestamped-retrieval) for the
 restart command and read-only smoke test.
 
-## Register in Open WebUI (same pattern as SearXNG)
+## Connecting an MCP client
 
-1. Open `http://<storm1-tailscale-ip>:3000`, log in as admin.
+Point your MCP client at `http://HOST_IP:8002/mcp` (no trailing slash; `HOST_IP`
+is the address of the machine running the proxy). Clients typically ask for a
+transport type (Streamable HTTP), the server URL, and authentication (none for
+this server).
+
+### Example: Open WebUI
+
+1. Open `http://HOST_IP:3000`, log in as admin.
 2. **Admin Panel → Settings → External Tools → +**.
 3. Add a tool server:
    - **Type:** MCP (Streamable HTTP)
-   - **URL:** `http://<storm1-tailscale-ip>:8002/mcp` (NO trailing slash with
+   - **URL:** `http://HOST_IP:8002/mcp` (NO trailing slash with
      `mcp >= 1.28`; `/mcp/` 307-redirects and drops the POST body)
    - **Auth:** None
    - **ID:** `whisper`
@@ -109,9 +118,9 @@ restart command and read-only smoke test.
 4. Save. Then **Admin Panel → Settings → Models**, edit your model, enable the
    Whisper Transcription tool.
 
-**If Open WebUI runs in Docker** (the `~/gemma-stack` compose) and can't reach
-the host process directly, use `http://host.docker.internal:8002/mcp` and add to
-the `open-webui` service in `docker-compose.yml`:
+**If your MCP client runs in Docker** and cannot reach the host process
+directly, use `http://host.docker.internal:8002/mcp` and add to that client's
+service in its compose file:
 
 ```yaml
     extra_hosts:
@@ -169,7 +178,7 @@ The `.txt`/`.srt`/`.json` also land on disk at
 | `UPLOADS_DIR` | `<TRANSCRIBER_DIR>/uploads` | Scanned by `list_audio_files` |
 | `OUTPUTS_DIR` | `<TRANSCRIBER_DIR>/outputs` | Read `jobs.json` for transcribed-flag |
 | `PORT` | `8002` | MCP listen port |
-| `HOST` | `0.0.0.0` | Bind for Tailscale access |
+| `HOST` | `0.0.0.0` | Bind address; choose an interface reachable from your clients |
 | `VRAM_WARN_MB` | `2048` | Free-VRAM threshold for the non-blocking warning |
 | `MAX_TRANSCRIPT_CHARS` | `4000` | Truncate plaintext preview in `get_job` response |
 
