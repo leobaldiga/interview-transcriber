@@ -4,7 +4,7 @@ An MCP (Streamable HTTP) tool server that lets **Gemma** (via Open WebUI)
 transcribe large audio files by driving your already-running **Interview
 Transcriber** app (FastAPI on `:8765`). It owns no models and does no GPU work —
 it discovers files, submits jobs through the app's existing queue, polls status,
-and returns transcript text. Outputs land in `outputs/<group>/<job_id>/` exactly
+and returns transcript content. Outputs land in `outputs/<group>/<job_id>/` exactly
 as the web UI produces them.
 
 This mirrors the SearXNG MCP pattern already in your `~/gemma-stack` Open WebUI
@@ -16,7 +16,7 @@ body.
 
 | File | Purpose |
 |------|---------|
-| `mcp_proxy.py` | FastMCP server: 5 tools, pure `httpx` client to `:8765` |
+| `mcp_proxy.py` | FastMCP server, `httpx` client to `:8765` |
 | `requirements-mcp.txt` | `mcp` + `httpx` + `uvicorn` (installed into the app's `.venv`) |
 | `whisper-mcp.service` | systemd user unit for storm1 |
 
@@ -25,43 +25,59 @@ body.
 - **`list_whisper_models()`** — model table with VRAM/speed/accuracy (int8/CUDA
   footprints). The transcribe tool enforces choosing one.
 - **`list_audio_files()`** — scans the app's `uploads/` dir; returns name, path,
-  size, duration, and whether already transcribed.
+  size, duration, whether already transcribed, and timestamped JSON availability.
 - **`transcribe_audio(audio_path, whisper_model, language?, num_speakers?, group?)`**
   — **required** `whisper_model`. If empty/invalid, returns the model list and
   tells Gemma to ask you first. Pre-flight VRAM warn (non-blocking). Submits via
   the app's multipart `/api/transcribe`; returns `{job_id, status:"queued"}`.
 - **`get_job(job_id)`** — poll until `done`; returns the diarized transcript
-  (truncated, full text at `transcript_path`) + `txt/srt/json` paths.
-- **`list_jobs()`** — lightweight job list (no transcript bodies).
+  (truncated, with a bounded timestamped preview when JSON is available) +
+  `txt/srt/json` paths.
+- **`read_transcript_segments(job_id, start_s?, end_s?, cursor?, max_segments?, include_words?)`**
+  — preferred read-only, timestamp-aware transcript retrieval. It fetches the
+  app's `/api/preview/{job_id}/json` response over HTTP, returns bounded whole
+  segments with stored seconds-based timestamps and speaker labels, and includes
+  provenance, coverage, stable segment IDs, and pagination metadata. Windows
+  use half-open `[start_s, end_s)` filtering; any overlapping segment is
+  returned whole and marked if it crosses a boundary. The app stores word
+  records rather than timed segment records, so segments are deterministically
+  grouped at speaker changes, pauses over 1.5 seconds, 5-second duration, 80
+  words, or 240 joined text characters. Thai/CJK tokens use the app's
+  script-aware joining behavior; token text and punctuation are not normalized.
+  Pages are limited to 100 segments and 64 KiB. A single source token is not
+  split; if a segment exceeds the response limit it is reported explicitly
+  without truncation or skipped tokens.
+  `include_words` defaults to false. For every continuation call, repeat the
+  original `start_s`, `end_s`, `max_segments`, and `include_words` values and
+  pass `next_cursor` unchanged; cursors are tied to the source JSON content and
+  those options. Restart retrieval if a cursor is rejected as stale or
+  incompatible. Missing or malformed timed JSON is reported explicitly;
+  timing is never estimated from plaintext.
+- **`read_transcript_chunk(job_id, start_char, max_chars?)`** — legacy plaintext
+  retrieval by zero-based character offsets, not audio time. Keep it for
+  compatibility; use `read_transcript_segments` for timed retrieval.
+- **`list_jobs()`** — lightweight job list (no transcript bodies), including
+  whether timestamped JSON is listed for each job.
 
-## Install (on storm1, in the interview-transcriber repo)
+`list_audio_files`, `search_transcripts`, and `get_job` also direct callers to
+`read_transcript_segments` for the preferred timed route. Transcript search is
+still plaintext-based; it does not calculate time ranges.
+
+## Install dependencies (operator-managed host)
 
 ```bash
 cd ~/interview-transcriber
-# copy mcp_proxy.py, requirements-mcp.txt, whisper-mcp.service into the repo root
 ./.venv/bin/pip install -r requirements-mcp.txt
 ```
 
-## Run
+## Private MCP service
 
-Either directly:
-
-```bash
-cd ~/interview-transcriber
-./.venv/bin/python mcp_proxy.py
-# -> MCP endpoint: http://0.0.0.0:8002/mcp  (no trailing slash)
-```
-
-Or as a systemd user service (recommended — auto-restarts, survives logout):
-
-```bash
-mkdir -p ~/.config/systemd/user
-cp whisper-mcp.service ~/.config/systemd/user/
-systemctl --user daemon-reload
-systemctl --user enable --now whisper-mcp
-journalctl --user -u whisper-mcp -f          # check it started
-sudo loginctl enable-linger $USER            # run when not SSH'd in
-```
+The private deployment uses the repository `.venv` and serves MCP on
+`172.21.0.1:8002`. An operator deploying proxy changes should update the
+operator-managed service code and restart **only**
+`whisper-mcp-private.service`; the transcription app does not need restarting.
+See [Deploying timestamped retrieval](#deploying-timestamped-retrieval) for the
+restart command and read-only smoke test.
 
 ## Register in Open WebUI (same pattern as SearXNG)
 
@@ -139,7 +155,7 @@ The `.txt`/`.srt`/`.json` also land on disk at
 | `PORT` | `8002` | MCP listen port |
 | `HOST` | `0.0.0.0` | Bind for Tailscale access |
 | `VRAM_WARN_MB` | `2048` | Free-VRAM threshold for the non-blocking warning |
-| `MAX_TRANSCRIPT_CHARS` | `60000` | Truncate transcript in `get_job` response |
+| `MAX_TRANSCRIPT_CHARS` | `4000` | Truncate plaintext preview in `get_job` response |
 
 ## Optional streamlining (not implemented)
 
@@ -148,3 +164,58 @@ Multipart submission re-uploads each file over loopback and duplicates it in
 could add a ~20-line `POST /api/transcribe-path` endpoint to `app.py` that
 accepts a path already in `uploads/` and skips the copy, then point the proxy at
 it. Not needed for correctness — loopback copy is fast.
+
+## Deploying timestamped retrieval
+
+This repository change does not deploy or restart services. The tracked
+`whisper-mcp.service` is documented as a systemd **user** unit, but this does not
+establish which manager installs the separately named
+`whisper-mcp-private.service`; verify its installation scope on the operator's
+deployment. Restart **only** that private MCP service with the manager where it
+is installed; do not restart the transcription app. Its configured command
+should use the repository `.venv` and bind MCP on `172.21.0.1:8002`:
+
+```ini
+ExecStart=/path/to/interview-transcriber/.venv/bin/uvicorn mcp_proxy:mcp.streamable_http_app --factory --host 172.21.0.1 --port 8002
+```
+
+Use exactly one of these commands, matching the manager where the unit is
+installed:
+
+```bash
+# If installed as a user unit:
+systemctl --user restart whisper-mcp-private.service
+# If installed as a system unit:
+sudo systemctl restart whisper-mcp-private.service
+```
+
+After restarting, refresh tool discovery in the private MCP client if it does
+not show `read_transcript_segments`.
+
+Read-only post-deployment smoke test (replace the job ID with one supplied by
+the operator; this does not submit or modify a transcription job):
+
+```text
+read_transcript_segments(
+  job_id="<operator-supplied-job-id>",
+  start_s=0,
+  end_s=600,
+  max_segments=50,
+  include_words=false
+)
+```
+
+If the first call returns `has_more=true`, continue with the returned cursor and
+repeat every original option (replace the cursor placeholder with the returned
+`next_cursor`):
+
+```text
+read_transcript_segments(
+  job_id="<same-operator-supplied-job-id>",
+  start_s=0,
+  end_s=600,
+  cursor="<returned-next-cursor>",
+  max_segments=50,
+  include_words=false
+)
+```
