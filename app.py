@@ -3,7 +3,7 @@ Interview Transcriber — Local webapp for transcribing and diarizing
 research interview audio.
 
 Stack: FastAPI + faster-whisper + pyannote.audio
-Target: Ubuntu 24.04 + NVIDIA GPU + Tailscale
+Target: Linux + NVIDIA GPU; access via localhost or your preferred private network
 """
 
 import asyncio
