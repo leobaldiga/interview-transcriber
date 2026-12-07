@@ -226,9 +226,9 @@ Compute endpoints:
 - `POST /api/compute/tests`
 - `GET /api/compute/tests/{id}`
 
-The optional MCP proxy normally listens on port 8002 and drives the running backend rather than executing models itself. Tools include `list_audio_files`, `list_whisper_models`, `transcribe_audio`, `get_job`, `list_jobs`, `get_compute_selection`, `list_groups`, `search_transcripts`, and `read_transcript_chunk`.
+The optional MCP proxy normally listens on port 8002 and drives the running backend rather than executing models itself. Tools include `list_audio_files`, `list_whisper_models`, `transcribe_audio`, `get_job`, `list_jobs`, `get_compute_selection`, `list_groups`, `search_transcripts`, `read_transcript_segments`, and `read_transcript_chunk`.
 
-Search can match interview identifiers, filenames/titles, or transcript text. Chunk retrieval returns character offsets and a SHA-256 fingerprint; clients should follow `next_start_char` until `has_more` is false and stop if the fingerprint changes. See [MCP setup](mcp_README.md) for installation and client configuration.
+Search covers transcript content only and requires an explicit scope: a group, an explicit `job_ids` list, or `all_groups=True`. Filename and identifier lookups are served by `list_jobs`. Chunk retrieval returns character offsets and a SHA-256 fingerprint; clients should follow `next_start_char` until `has_more` is false and stop if the fingerprint changes; `read_transcript_segments` is the preferred timestamp-aware reader. See [MCP setup](mcp_README.md) for installation and client configuration.
 
 ## Troubleshooting
 
