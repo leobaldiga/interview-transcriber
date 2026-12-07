@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from typing import NoReturn
 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -17,7 +18,7 @@ def echo(msg: str = "") -> None:
     print(msg, flush=True)
 
 
-def fail(msg: str, code: int = 1) -> None:
+def fail(msg: str, code: int = 1) -> "NoReturn":
     echo(f"[ERROR] {msg}")
     raise SystemExit(code)
 
@@ -139,6 +140,145 @@ def write_env(env_path: Path) -> None:
     echo("[OK] .env created")
 
 
+# --- Model catalogue controls (offline; no venv, no cache resolution) --------
+
+
+def _load_catalogue():
+    """Import the registry lazily so --list-models works before any venv exists."""
+    sys.path.insert(0, str(BASE_DIR))
+    import model_registry  # noqa: PLC0415 — deliberately deferred
+
+    try:
+        return model_registry, model_registry.load_catalogue()
+    except model_registry.CatalogueError as exc:
+        fail(f"Model catalogue is invalid: {exc}")
+
+
+def list_models() -> int:
+    """Print the packaged catalogue. Works offline, before the service starts."""
+    model_registry, catalogue = _load_catalogue()
+    default_id = None
+    for entry in catalogue.models:
+        if entry.default:
+            default_id = entry.id
+    echo("")
+    echo(f"Model catalogue: {catalogue.path}")
+    echo(f"Schema version:  {catalogue.schema_version}")
+    echo("")
+    for entry in catalogue.models:
+        marker = "*" if entry.id == default_id else " "
+        languages = ", ".join(entry.languages) or "-"
+        echo(f" {marker} {entry.id}")
+        echo(f"     label:     {entry.label}")
+        echo(f"     languages: {languages}")
+        echo(f"     source:    {entry.source}")
+        if entry.revision:
+            echo(f"     revision:  {entry.revision}")
+        if entry.aliases:
+            echo(f"     aliases:   {', '.join(entry.aliases)}")
+    echo("")
+    echo("(* = catalogue default)")
+    return 0
+
+
+def _env_value(env_path: Path, key: str) -> str | None:
+    if not env_path.exists():
+        return None
+    for line in env_path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if line.startswith(f"{key}="):
+            return line.split("=", 1)[1].strip()
+    return None
+
+
+def set_env_value(env_path: Path, key: str, value: str) -> None:
+    """Set KEY=value in .env, preserving every other line."""
+    lines: list[str] = []
+    if env_path.exists():
+        lines = env_path.read_text(encoding="utf-8").splitlines()
+    replaced = False
+    for i, line in enumerate(lines):
+        if line.strip().startswith(f"{key}="):
+            lines[i] = f"{key}={value}"
+            replaced = True
+            break
+    if not replaced:
+        lines.append(f"{key}={value}")
+    env_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def set_model(model_id: str) -> int:
+    """Validate a model id against the catalogue and record it in .env."""
+    model_registry, catalogue = _load_catalogue()
+    entry = catalogue.resolve(model_id)
+    if entry is None:
+        fail(
+            f"Unknown model '{model_id}'. Run --list-models to see the catalogue."
+        )
+    env_path = BASE_DIR / ".env"
+    set_env_value(env_path, "WHISPER_MODEL", entry.id)
+    echo(f"[OK] WHISPER_MODEL={entry.id} written to {env_path}")
+    if entry.id != model_id:
+        echo(f"[INFO] alias '{model_id}' resolved to canonical id '{entry.id}'")
+    return 0
+
+
+def prefetch(model_id: str | None) -> int:
+    """Download model artifacts into the worker-resolved HF cache.
+
+    Uses the worker interpreter and its environment (never an assumed .venv)
+    and never loads a model onto a GPU. Opt-in only.
+    """
+    import worker_runtime  # noqa: PLC0415
+
+    model_registry, catalogue = _load_catalogue()
+    if model_id:
+        entry = catalogue.resolve(model_id)
+        if entry is None:
+            fail(f"Unknown model '{model_id}'. Run --list-models to see the catalogue.")
+        entries = [entry]
+    else:
+        entries = list(catalogue.models)
+
+    try:
+        py_exe = worker_runtime.resolve_worker_python(worker_runtime.ROLE_WHISPER)
+    except worker_runtime.WorkerRuntimeError as exc:
+        fail(f"No worker environment available for prefetch: {exc}")
+
+    env = dict(os.environ)
+    env.update(worker_runtime.build_worker_env(py_exe, {"backend": "cpu", "id": "cpu"}))
+    token = _env_value(BASE_DIR / ".env", "HF_TOKEN") or _read_token_file()
+    if token:
+        env["HF_TOKEN"] = token
+
+    for entry in entries:
+        echo(f"[..] Prefetching {entry.id} ({entry.source}) into the worker cache")
+        code = (
+            "import sys\n"
+            "from huggingface_hub import snapshot_download\n"
+            "snapshot_download(repo_id=sys.argv[1], revision=sys.argv[2] or None)\n"
+        )
+        result = subprocess.run(
+            [str(py_exe), "-c", code, entry.source, entry.revision or ""],
+            cwd=BASE_DIR,
+            env=env,
+        )
+        if result.returncode != 0:
+            fail(f"Prefetch failed for {entry.id}")
+        echo(f"[OK] {entry.id} prefetched")
+    return 0
+
+
+def _read_token_file() -> str | None:
+    for name in (".hftoken", ".hf_token"):
+        p = BASE_DIR / name
+        if p.exists():
+            value = p.read_text(encoding="utf-8").strip()
+            if value:
+                return value
+    return None
+
+
 def create_venv(py: str, path: Path) -> Path:
     remove_dir(path)
     run([py, "-m", "venv", str(path)])
@@ -149,7 +289,48 @@ def create_venv(py: str, path: Path) -> Path:
     return py_exe
 
 
-def main() -> None:
+def build_parser() -> "argparse.ArgumentParser":
+    import argparse  # noqa: PLC0415
+
+    parser = argparse.ArgumentParser(
+        prog="install.py",
+        description="Interview Transcriber setup, plus offline model-catalogue controls.",
+    )
+    parser.add_argument(
+        "--list-models",
+        action="store_true",
+        help="Print the packaged model catalogue and exit (offline; no venv needed).",
+    )
+    parser.add_argument(
+        "--model",
+        metavar="ID",
+        help="Validate a model id against the catalogue and write WHISPER_MODEL to .env.",
+    )
+    parser.add_argument(
+        "--prefetch",
+        nargs="?",
+        const="",
+        metavar="ID",
+        help=(
+            "Download model artifacts into the worker-resolved HF cache and exit. "
+            "With no ID, prefetches every catalogue entry. Opt-in; never loads a model."
+        ),
+    )
+    return parser
+
+
+def main(argv: "list[str] | None" = None) -> None:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    # Model controls run before any venv work so they work on a bare machine.
+    if args.list_models:
+        raise SystemExit(list_models())
+    if args.model:
+        raise SystemExit(set_model(args.model))
+    if args.prefetch is not None:
+        raise SystemExit(prefetch(args.prefetch or None))
+
     echo("")
     echo("==========================================")
     echo("  Interview Transcriber v5 — Setup")

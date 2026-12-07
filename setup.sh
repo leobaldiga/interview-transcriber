@@ -3,6 +3,71 @@
 # Ubuntu 24.04 + NVIDIA GPU
 set -euo pipefail
 
+# ── 0. Model catalogue controls ─────────────────────────────────────
+# These are forwarded to install.py, which owns the catalogue parser.
+# --list-models must work on a bare machine: it exits before any venv is
+# created, any dependency is installed, or anything on the host is modified.
+SETUP_MODEL=""
+SETUP_PREFETCH=""
+SETUP_LIST_MODELS=""
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --list-models)
+      SETUP_LIST_MODELS=1
+      shift
+      ;;
+    --model)
+      if [ $# -lt 2 ]; then
+        echo "[ERROR] --model requires a model id (try --list-models)" >&2
+        exit 2
+      fi
+      SETUP_MODEL="$2"
+      shift 2
+      ;;
+    --model=*)
+      SETUP_MODEL="${1#*=}"
+      shift
+      ;;
+    --prefetch)
+      SETUP_PREFETCH="1"
+      if [ $# -ge 2 ] && [ "${2#--}" = "$2" ]; then
+        SETUP_PREFETCH="$2"
+        shift 2
+      else
+        shift
+      fi
+      ;;
+    --prefetch=*)
+      SETUP_PREFETCH="${1#*=}"
+      shift
+      ;;
+    -h|--help)
+      cat <<'USAGE'
+Usage: ./setup.sh [--list-models] [--model ID] [--prefetch[=ID]]
+
+  --list-models     Print the packaged model catalogue and exit (offline).
+  --model ID        Write WHISPER_MODEL=ID to .env after setup.
+  --prefetch[=ID]   Download model artifacts into the worker cache (opt-in).
+USAGE
+      exit 0
+      ;;
+    *)
+      echo "[ERROR] Unknown argument: $1 (try --help)" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [ -n "$SETUP_LIST_MODELS" ]; then
+  LIST_PYTHON=$(command -v python3 || true)
+  if [ -z "$LIST_PYTHON" ]; then
+    echo "[ERROR] python3 not found. Install with: sudo apt install python3" >&2
+    exit 1
+  fi
+  exec "$LIST_PYTHON" "$(dirname "$0")/install.py" --list-models
+fi
+
 echo ""
 echo "=========================================="
 echo "  Interview Transcriber v5 — Setup"
@@ -127,6 +192,23 @@ EOF
   echo "[OK] .env created"
 else
   echo "[SKIP] .env already exists"
+fi
+
+# ── 9. Model selection (forwarded to install.py) ────────────────────
+# install.py owns the catalogue parser and the worker cache/prefetch
+# interface, so setup.sh forwards rather than reimplements them.
+if [ -n "$SETUP_MODEL" ] || [ -n "$SETUP_PREFETCH" ]; then
+  echo ""
+  if [ -n "$SETUP_MODEL" ]; then
+    .venv/bin/python install.py --model "$SETUP_MODEL"
+  fi
+  if [ -n "$SETUP_PREFETCH" ]; then
+    if [ "$SETUP_PREFETCH" = "1" ]; then
+      .venv/bin/python install.py --prefetch
+    else
+      .venv/bin/python install.py --prefetch="$SETUP_PREFETCH"
+    fi
+  fi
 fi
 
 # ── Done ────────────────────────────────────────────────────────────

@@ -154,14 +154,12 @@
             </div>
             <div class="option-group">
               <label class="option-label" for="whisperModel">Whisper Model</label>
-              <select id="whisperModel" class="option-select">
-                <option value="large-v3-turbo" selected>large-v3-turbo</option>
-                <option value="large-v3">large-v3</option>
-                <option value="Vinxscribe/biodatlab-whisper-th-large-v3-faster">Thonburian large-v3</option>
-                <option value="nectec/Pathumma-whisper-th-large-v3">Pathumma large-v3</option>
-                <option value="medium">medium</option>
-                <option value="small">small</option>
+              <!-- Options come from GET /api/models; the catalogue is the only
+                   source of model ids, so nothing is hard-coded here. -->
+              <select id="whisperModel" class="option-select" disabled>
+                <option value="">Loading models…</option>
               </select>
+              <p class="adv-hint" id="modelStatus" role="status"></p>
             </div>
             <div class="option-group">
               <label class="option-label" for="jobGroupSelect">Group</label>
@@ -199,8 +197,8 @@
                   <input type="number" id="advTemperature" class="option-input" value="0" min="0" max="1" step="0.1">
                 </div>
                 <div class="adv-field">
-                  <label class="adv-label" for="advChunkLength">Chunk length (s) <span class="adv-hint">30s default; shorter = more VRAM stable</span></label>
-                  <input type="number" id="advChunkLength" class="option-input" value="30" min="5" max="60">
+                  <label class="adv-label" for="advChunkLength">Chunk length (s) <span class="adv-hint">20s default; shorter = more VRAM stable</span></label>
+                  <input type="number" id="advChunkLength" class="option-input" value="20" min="5" max="60">
                 </div>
                 <div class="adv-field">
                   <label class="adv-label" for="advNoSpeechThreshold">No-speech threshold <span class="adv-hint">0.6 default; lower = transcribe more</span></label>
@@ -208,7 +206,7 @@
                 </div>
                 <div class="adv-field adv-field--wide">
                   <label class="adv-label" for="advHotwords">Hotwords / vocabulary hints <span class="adv-hint">space-separated; boosts specific terms</span></label>
-                  <input type="text" id="advHotwords" class="option-input adv-input--wide" placeholder="e.g. Suphanburi aquaculture tilapia">
+                  <input type="text" id="advHotwords" class="option-input adv-input--wide" placeholder="e.g. place names, technical terms, participant names">
                 </div>
                 <div class="adv-field adv-field--checkbox">
                   <label class="checkbox-label">
@@ -233,19 +231,19 @@
                 </div>
                 <div class="adv-field">
                   <label class="adv-label" for="advMinTurnDuration">Min turn duration (s) <span class="adv-hint">Turns shorter than this are merged into neighbor</span></label>
-                  <input type="number" id="advMinTurnDuration" class="option-input" value="1.5" min="0" max="5" step="0.1">
+                  <input type="number" id="advMinTurnDuration" class="option-input" value="1.2" min="0" max="5" step="0.1">
                 </div>
                 <div class="adv-field">
                   <label class="adv-label" for="advMinWordCount">Min words per turn <span class="adv-hint">Turns with fewer words are also merged (catches single-word artefacts)</span></label>
-                  <input type="number" id="advMinWordCount" class="option-input" value="4" min="1" max="20" step="1">
+                  <input type="number" id="advMinWordCount" class="option-input" value="3" min="1" max="20" step="1">
                 </div>
                 <div class="adv-field">
                   <label class="adv-label" for="advMinSilence">Min silence between turns (s) <span class="adv-hint">Longer = fewer speaker changes</span></label>
-                  <input type="number" id="advMinSilence" class="option-input" value="0.5" min="0" max="3" step="0.1">
+                  <input type="number" id="advMinSilence" class="option-input" value="0.7" min="0" max="3" step="0.1">
                 </div>
                 <div class="adv-field">
-                  <label class="adv-label" for="advMinClusterSize">Min cluster size (frames) <span class="adv-hint">Higher = fewer spurious speaker clusters (75 recommended for interviews)</span></label>
-                  <input type="number" id="advMinClusterSize" class="option-input" value="75" min="10" max="300" step="5">
+                  <label class="adv-label" for="advMinClusterSize">Min cluster size (frames) <span class="adv-hint">Higher = fewer spurious speaker clusters (35 recommended for interviews)</span></label>
+                  <input type="number" id="advMinClusterSize" class="option-input" value="35" min="10" max="300" step="5">
                 </div>
               </div>
 

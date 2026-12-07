@@ -26,6 +26,7 @@ import math
 import os
 import re
 import subprocess
+import time
 import unicodedata
 from pathlib import Path
 from typing import Any
@@ -87,85 +88,114 @@ mcp = FastMCP(
 )
 
 
-# --- Whisper model catalogue (static; VRAM figures are faster-whisper int8 ---
-# --- on CUDA, which app.py forces for cuda device) ---------------------------
+# --- Whisper model catalogue (proxied from the transcriber) ------------------
+# The proxy owns no model catalogue. GET /api/models on the transcriber is the
+# only source of ids, availability, and the effective default; a static list
+# here would make removed or renamed models look valid again.
+#
+# Degraded modes are per-upstream and in-memory: a failed refresh serves the
+# last successful payload marked stale (up to MODEL_CACHE_TTL_SECONDS), and a
+# failed refresh never resets that clock. A 404 means the upstream predates the
+# endpoint, so it is reported immediately instead of serving stale data.
 
-WHISPER_MODELS: list[dict[str, Any]] = [
-    {
-        "model": "large-v3-turbo",
-        "params": "809M",
-        "vram_gb": "~1.5-2.5",
-        "speed": "~8x realtime on RTX 3060",
-        "accuracy": "Near large-v3; ~3-4% WER",
-        "note": "App default. Best co-resident choice alongside a locally hosted LLM (low VRAM, fast).",
-    },
-    {
-        "model": "large-v3",
-        "params": "1550M",
-        "vram_gb": "~2.5-3.5",
-        "speed": "~8x realtime on RTX 3060",
-        "accuracy": "Best (~2.7% WER)",
-        "note": "Max accuracy. Use when the co-resident LLM is idle or VRAM headroom is ample.",
-    },
-    {
-        "model": "large-v2",
-        "params": "1550M",
-        "vram_gb": "~2.5-3.5",
-        "speed": "~8x realtime on RTX 3060",
-        "accuracy": "~2.4% WER (EN)",
-        "note": "Legacy large model; rarely preferred over large-v3.",
-    },
-    {
-        "model": "distil-large-v3",
-        "params": "~756M",
-        "vram_gb": "~1.5",
-        "speed": "~6x faster than large-v3",
-        "accuracy": "Within ~1% WER of large-v3",
-        "note": "Distilled; great speed/VRAM, English-centric.",
-    },
-    {
-        "model": "medium",
-        "params": "769M",
-        "vram_gb": "~2.0",
-        "speed": "~2x realtime",
-        "accuracy": "~3.5% WER (EN)",
-        "note": "Light fallback if VRAM is very tight.",
-    },
-    {
-        "model": "small",
-        "params": "244M",
-        "vram_gb": "~1.0",
-        "speed": "~4x realtime",
-        "accuracy": "Good for clean audio / drafts",
-        "note": "Very light; useful when VRAM is very tight.",
-    },
-    # Thai-specific models referenced by app.py (process_job _th_models set)
-    {
-        "model": "nectec/Pathumma-whisper-th-large-v3",
-        "params": "large",
-        "vram_gb": "~3.0",
-        "speed": "large-class",
-        "accuracy": "Tuned for Thai",
-        "note": "Thai language; app forces language='th' when auto-detected.",
-    },
-    {
-        "model": "nectec/Pathumma-whisper-th-medium",
-        "params": "medium",
-        "vram_gb": "~2.0",
-        "speed": "medium-class",
-        "accuracy": "Tuned for Thai",
-        "note": "Lighter Thai option.",
-    },
-    {
-        "model": "Vinxscribe/biodatlab-whisper-th-large-v3-faster",
-        "params": "large",
-        "vram_gb": "~3.0",
-        "speed": "large-class",
-        "accuracy": "Tuned for Thai (CTranslate2)",
-        "note": "Thai language; faster-whisper native.",
-    },
-]
-_VALID_MODELS = {m["model"] for m in WHISPER_MODELS}
+MODEL_CACHE_TTL_SECONDS = 300.0
+
+# upstream URL -> {"payload": dict, "fetched_at": monotonic seconds}
+_MODEL_CACHE: dict[str, dict[str, Any]] = {}
+
+
+class ModelCatalogueUnavailable(Exception):
+    """The catalogue could not be obtained and no usable cache exists."""
+
+    def __init__(self, message: str, code: str):
+        super().__init__(message)
+        self.message = message
+        self.code = code
+
+
+def _adapter_entry(entry: dict[str, Any]) -> dict[str, Any]:
+    """Map one /api/models entry onto the legacy MCP model shape.
+
+    Legacy fields (model, params, vram_gb, speed, accuracy, note) keep their
+    names and string types; availability is surfaced additively so existing
+    clients that ignore unknown keys keep working.
+    """
+    vram = entry.get("estimated_vram_gb")
+    vram_text = f"~{vram:g}" if isinstance(vram, (int, float)) else "unknown"
+    return {
+        "model": entry.get("id"),
+        "params": entry.get("params") or "unknown",
+        "vram_gb": vram_text,
+        "speed": entry.get("speed_note") or "unknown",
+        "accuracy": entry.get("accuracy_note") or "unknown",
+        "note": entry.get("note") or "",
+        # Additive availability metadata (not part of the legacy contract).
+        "present": entry.get("present"),
+        "download_required": entry.get("download_required"),
+        "verified_usable": entry.get("verified_usable"),
+        "aliases": list(entry.get("aliases") or []),
+    }
+
+
+async def _fetch_model_catalogue() -> dict[str, Any]:
+    """Return the transcriber's catalogue, with stale fallback.
+
+    Raises ModelCatalogueUnavailable when the upstream is down and the cache is
+    empty or older than MODEL_CACHE_TTL_SECONDS, or when the upstream 404s.
+    """
+    url = f"{TRANSCRIBER_URL}/api/models"
+    cached = _MODEL_CACHE.get(url)
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as c:
+            r = await c.get(url)
+            if r.status_code == 404:
+                # Never serve stale here: a 404 means the running app predates
+                # the endpoint, so cached data would describe a different build.
+                raise ModelCatalogueUnavailable(
+                    "The transcriber at "
+                    f"{TRANSCRIBER_URL} does not expose /api/models — it needs to be "
+                    "upgraded to a version that ships the packaged model catalogue.",
+                    "UPSTREAM_NEEDS_UPGRADE",
+                )
+            r.raise_for_status()
+            payload = r.json()
+    except ModelCatalogueUnavailable:
+        raise
+    except Exception as exc:
+        if cached is not None:
+            age = time.monotonic() - cached["fetched_at"]
+            if age <= MODEL_CACHE_TTL_SECONDS:
+                stale = dict(cached["payload"])
+                stale["stale"] = True
+                stale["age_seconds"] = int(age)
+                return stale
+        raise ModelCatalogueUnavailable(
+            f"The transcriber's model catalogue is unavailable ({exc}). "
+            "Check that the app is running and reachable.",
+            "CATALOGUE_UNAVAILABLE",
+        ) from exc
+
+    _MODEL_CACHE[url] = {"payload": payload, "fetched_at": time.monotonic()}
+    fresh = dict(payload)
+    fresh["stale"] = False
+    fresh["age_seconds"] = 0
+    return fresh
+
+
+def _catalogue_models(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    return [_adapter_entry(m) for m in payload.get("models") or []]
+
+
+def _resolve_catalogue_model(payload: dict[str, Any], requested: str) -> str | None:
+    """Resolve an accepted identifier (canonical id or alias) to a canonical id."""
+    if not requested:
+        return None
+    for entry in payload.get("models") or []:
+        if entry.get("id") == requested:
+            return entry["id"]
+        if requested in (entry.get("aliases") or []):
+            return entry["id"]
+    return None
 
 
 # --- Helpers -----------------------------------------------------------------
@@ -688,9 +718,19 @@ async def list_whisper_models() -> dict:
 
     IMPORTANT for the assistant: before calling transcribe_audio(), you MUST ask
     the user which model to use. Present these options (call this tool to fetch
-    them) and let the user choose. Default recommendation when unsure:
-    'large-v3-turbo' (low VRAM, fast, near-large-v3 accuracy).
+    them) and let the user choose. Default recommendation when unsure: use the
+    'default' field returned here.
     """
+    try:
+        catalogue = await _fetch_model_catalogue()
+    except ModelCatalogueUnavailable as exc:
+        return {
+            "error": exc.message,
+            "error_code": exc.code,
+            "models": [],
+            "default": None,
+        }
+
     selection = await _selected_device_summary()
     if selection and selection.get("backend") == "cuda":
         coresident_note = (
@@ -712,12 +752,22 @@ async def list_whisper_models() -> dict:
             "Submissions without a device override will be rejected until a device is "
             "selected in the app's Compute settings."
         )
-    return {
-        "default": "large-v3-turbo",
+    result = {
+        "default": catalogue.get("effective_default"),
         "coresident_note": coresident_note,
         "selected_device": selection,
-        "models": WHISPER_MODELS,
+        "models": _catalogue_models(catalogue),
+        # Additive degraded-mode metadata (legacy clients ignore unknown keys).
+        "stale": bool(catalogue.get("stale")),
+        "age_seconds": catalogue.get("age_seconds", 0),
     }
+    config_error = catalogue.get("configuration_error")
+    if config_error:
+        result["configuration_error"] = config_error
+    inventory = catalogue.get("inventory")
+    if inventory:
+        result["inventory"] = inventory
+    return result
 
 
 @mcp.tool()
@@ -842,15 +892,23 @@ async def transcribe_audio(
         {error, models} if whisper_model is invalid.
     """
     # Validate model choice — enforce the "ask the user first" contract.
-    if not whisper_model or whisper_model not in _VALID_MODELS:
+    # The catalogue is the only authority on accepted identifiers; aliases
+    # resolve to their canonical id before the request reaches the app.
+    try:
+        catalogue = await _fetch_model_catalogue()
+    except ModelCatalogueUnavailable as exc:
+        return {"error": exc.message, "error_code": exc.code}
+    canonical_model = _resolve_catalogue_model(catalogue, whisper_model)
+    if canonical_model is None:
         return {
             "error": (
                 f"whisper_model '{whisper_model}' is not in the supported list. "
                 "Ask the user which model to use, then re-call with a valid value."
             ),
-            "supported_models": WHISPER_MODELS,
-            "default": "large-v3-turbo",
+            "supported_models": _catalogue_models(catalogue),
+            "default": catalogue.get("effective_default"),
         }
+    whisper_model = canonical_model
 
     # Resolve the audio file (absolute path, or name under uploads/).
     p = Path(audio_path)

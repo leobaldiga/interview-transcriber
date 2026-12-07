@@ -123,8 +123,15 @@ def _tone_wav(path: str, seconds: float = 3.0, rate: int = 16000):
     sf.write(path, wave.astype(np.float32), rate)
 
 
-def probe_whisper_smoke(device: dict, model: str, audio_path: str | None) -> dict:
-    """Load the production model and run a complete decode (generator consumed)."""
+def probe_whisper_smoke(
+    device: dict, model: str, audio_path: str | None, revision: str | None = None
+) -> dict:
+    """Load the production model and run a complete decode (generator consumed).
+
+    ``model`` is the catalogue's source repository (or a local path) and
+    ``revision`` its pinned revision, so this probe loads the same snapshot
+    that inventory inspected and that production decoding requests.
+    """
     import tempfile
 
     from faster_whisper import WhisperModel
@@ -136,7 +143,17 @@ def probe_whisper_smoke(device: dict, model: str, audio_path: str | None) -> dic
         _tone_wav(audio_path)
 
     t0 = time.time()
-    model_obj = WhisperModel(model, device=backend, compute_type="auto")
+    load_kwargs = {}
+    if revision:
+        import inspect
+
+        if "revision" not in inspect.signature(WhisperModel.__init__).parameters:
+            raise RuntimeError(
+                f"MODEL_REVISION_UNSUPPORTED: pinned revision '{revision}' requires "
+                "a faster-whisper that accepts 'revision'"
+            )
+        load_kwargs["revision"] = revision
+    model_obj = WhisperModel(model, device=backend, compute_type="auto", **load_kwargs)
     segments_gen, info = model_obj.transcribe(
         audio_path,
         beam_size=1,
@@ -214,11 +231,19 @@ def main():
         elif mode == "torch":
             _write(result_file, "ok", probe_torch(device))
         elif mode == "whisper_smoke":
-            _write(
-                result_file,
-                "ok",
-                probe_whisper_smoke(device, args.get("model", "large-v3-turbo"), args.get("audio_path")),
-            )
+            model = args.get("model")
+            if not model:
+                # No hard-coded fallback: the model under test must be named by
+                # the caller (app.py passes the effective default).
+                _fail(result_file, "MODEL_NOT_SPECIFIED", "whisper_smoke requires an explicit 'model'")
+            else:
+                _write(
+                    result_file,
+                    "ok",
+                    probe_whisper_smoke(
+                        device, model, args.get("audio_path"), args.get("model_revision")
+                    ),
+                )
         elif mode == "pyannote_smoke":
             _write(
                 result_file,

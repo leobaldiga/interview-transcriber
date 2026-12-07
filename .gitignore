@@ -89,6 +89,10 @@ uploads/
 .venv-pyannote-pascal/
 
 # Persistent compute settings + compatibility reports (machine-local)
-config/
+# Ignore the directory's contents, never the directory itself: git cannot
+# re-include a file whose parent directory is excluded. The packaged model
+# catalogue is source and is the only exception.
+/config/*
+!/config/models.json
 node_modules/
 node_modules
