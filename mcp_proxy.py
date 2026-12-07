@@ -43,7 +43,7 @@ HOST = os.getenv("HOST", "0.0.0.0")
 # Warn (non-blocking) when free VRAM drops below this many MiB.
 VRAM_WARN_MB = int(os.getenv("VRAM_WARN_MB", "2048"))
 # Truncate transcript text returned in get_job() to keep tool responses small.
-MAX_TRANSCRIPT_CHARS = int(os.getenv("MAX_TRANSCRIPT_CHARS", "60000"))
+MAX_TRANSCRIPT_CHARS = int(os.getenv("MAX_TRANSCRIPT_CHARS", "4000"))
 
 AUDIO_EXTS = {".mp3", ".wav", ".m4a", ".ogg", ".flac", ".mp4", ".webm", ".aac"}
 
@@ -369,9 +369,9 @@ def list_audio_files(group: str = "") -> dict:
         "files": files,
         "note": "Pass a 'path' value to transcribe_audio(). Files with "
                 "'transcribed': true already have a completed transcript — use "
-                "get_job(job_id) with one of that file's 'job_ids' to retrieve it "
-                "instead of re-transcribing. Use list_groups() to see available "
-                "groups, or search_transcripts() to find files by content.",
+                "read_transcript_chunk(job_id) with one of that file's 'job_ids' "
+                "to read it instead of re-transcribing (use get_job(job_id) for "
+                "metadata/status). Use list_groups() or search_transcripts() to narrow.",
     }
 
 
@@ -556,8 +556,8 @@ async def get_job(job_id: str) -> dict:
     building_outputs / complete / error) to running / done / error.
 
     When done, includes:
-      transcript        - diarized text (truncated to MAX_TRANSCRIPT_CHARS; full
-                          text is at transcript_path)
+      transcript        - short diarized preview (capped at MAX_TRANSCRIPT_CHARS;
+                          call read_transcript_chunk(job_id) for the full transcript)
       transcript_path   - outputs/<group>/<job_id>/<stem>.txt
       srt_path, json_path
       language, duration_s, num_speakers, whisper_model
@@ -603,8 +603,8 @@ async def get_job(job_id: str) -> dict:
     if len(transcript) > MAX_TRANSCRIPT_CHARS:
         transcript = (
             transcript[:MAX_TRANSCRIPT_CHARS]
-            + f"\n...[truncated {len(transcript) - MAX_TRANSCRIPT_CHARS} chars; "
-            f"full text at {files.get('txt')}]"
+            + f"\n...[preview truncated ({len(transcript) - MAX_TRANSCRIPT_CHARS} more chars); "
+            f"call read_transcript_chunk('{job_id}', start_char=0) to read the full transcript]"
         )
         truncated = True
 
@@ -647,7 +647,8 @@ async def list_jobs(group: str = "", filename_contains: str = "") -> dict:
     """List transcription jobs known to the app (lightweight: no transcript bodies).
 
     Each entry has id, filename, group, status, language, duration, num_speakers,
-    created_at, completed_at. Use get_job(id) for the full transcript of a completed job.
+    created_at, completed_at. Use read_transcript_chunk(id) to read the full
+    transcript of a completed job, or get_job(id) for status/metadata.
 
     IMPORTANT for efficiency: narrow with `group` and/or `filename_contains`
     instead of listing every job and scanning it yourself. Call list_groups()
@@ -707,7 +708,7 @@ def search_transcripts(query: str, group: str = "", max_results: int = 15, conte
     Returns matching jobs, matched_fields, transcript hit_count, and up to
     five sample_hits with surrounding context. hit_count counts only text
     matches; metadata-only matches have hit_count=0 and sample_hits=[].
-    After finding a match, call get_job(job_id) to retrieve the transcript.
+    After finding a match, call read_transcript_chunk(job_id) to read the full transcript (do not use get_job or local filesystem search).
 
     Args:
         query: Non-empty filename fragment, interview code, keyword, or phrase.
@@ -793,7 +794,7 @@ def search_transcripts(query: str, group: str = "", max_results: int = 15, conte
         "transcripts_scanned": scanned,
         "count": len(matches),
         "matches": matches,
-        "note": "Call get_job(job_id) on a match to pull the full transcript into context.",
+        "note": "Call read_transcript_chunk(job_id) on a match to read the full transcript in chunks.",
     }
 
 
