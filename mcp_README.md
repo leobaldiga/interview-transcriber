@@ -1,6 +1,6 @@
 # whisper-mcp proxy
 
-An MCP (Streamable HTTP) tool server that lets **Gemma** (via Open WebUI)
+An MCP (Streamable HTTP) tool server that lets a LLM (via Open WebUI)
 transcribe large audio files by driving your already-running **Interview
 Transcriber** app (FastAPI on `:8765`). It owns no models and does no GPU work —
 it discovers files, submits jobs through the app's existing queue, polls status,
@@ -106,7 +106,7 @@ restart command and read-only smoke test.
    - **Auth:** None
    - **ID:** `whisper`
    - **Name:** Whisper Transcription
-4. Save. Then **Admin Panel → Settings → Models**, edit Gemma, enable the
+4. Save. Then **Admin Panel → Settings → Models**, edit your model, enable the
    Whisper Transcription tool.
 
 **If Open WebUI runs in Docker** (the `~/gemma-stack` compose) and can't reach
