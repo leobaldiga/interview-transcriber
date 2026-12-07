@@ -10,6 +10,7 @@ FastMCP and will not import).
 """
 
 import asyncio
+import json
 import types
 from pathlib import Path
 
@@ -243,3 +244,272 @@ def test_get_job_preserves_execution_metadata(fake_http):
     assert out["execution"]["transcription"]["device_id"] == GPU_A
     assert out["execution"]["transcription"]["compute_type"] == "int8_float32"
     assert out["execution"]["diarization"]["elapsed_seconds"] == 10.5
+
+
+def _word(text, start, end, speaker="Speaker 0"):
+    return {"text": text, "start": start, "end": end, "speaker": speaker}
+
+
+def _install_transcript(fake_http, words, job_id="job-1", status="complete"):
+    fake_http.responses[f"/api/jobs/{job_id}"] = {
+        "id": job_id,
+        "status": status,
+        "duration": 600,
+        "files": {"json": f"outputs/MCP/{job_id}/words.json"},
+    }
+    if status == "complete":
+        fake_http.responses[f"/api/preview/{job_id}/json"] = {
+            "filename": "interview_words.json",
+            "content": json.dumps(
+                {"info": {"language": "th", "language_probability": 0.98, "duration": 600},
+                 "speakers": ["Speaker 0", "Speaker 1"], "words": words},
+                ensure_ascii=False,
+            ),
+        }
+
+
+def test_read_transcript_segments_decodes_api_envelope_and_preserves_tokens(fake_http):
+    words = [
+        _word("ก", 0.0, 0.2),
+        _word("\u0e34,", 0.2, 0.4),
+        _word("hello!", 0.4, 0.8),
+    ]
+    _install_transcript(fake_http, words)
+
+    out = run(mcp_proxy.read_transcript_segments("job-1"))
+
+    assert out["source"]["type"] == "app_json_preview"
+    assert out["source"]["filename"] == "interview_words.json"
+    assert out["time_unit"] == "seconds"
+    assert out["info"]["language"] == "th"
+    assert out["segments"][0]["text"] == "ก\u0e34,hello!"
+    assert out["segments"][0]["speaker"] == "Speaker 0"
+    assert out["segments"][0]["start_s"] == 0
+    assert out["segments"][0]["end_s"] == 0.8
+    assert "words" not in out["segments"][0]
+    assert [request["method"] for request in fake_http.requests] == ["GET", "GET"]
+    assert all("/api/preview/job-1/json" in request["url"] or "/api/jobs/job-1" in request["url"]
+               for request in fake_http.requests)
+
+
+def test_read_segments_filters_half_open_window_and_keeps_boundary_segments(fake_http):
+    _install_transcript(fake_http, [
+        _word("first", 0, 1, "Speaker 0"),
+        _word("second", 1, 2, "Speaker 0"),
+        _word("third", 2, 3, "Speaker 1"),
+        _word("fourth", 3, 4, "Speaker 1"),
+    ])
+
+    out = run(mcp_proxy.read_transcript_segments("job-1", start_s=1.5, end_s=3))
+
+    assert [segment["text"] for segment in out["segments"]] == ["first second", "third fourth"]
+    assert out["requested_coverage"] == {"start_s": 1.5, "end_s": 3.0}
+    assert out["returned_coverage"] == {"start_s": 0, "end_s": 4}
+    assert out["segments"][0]["boundary_overlap"] == {
+        "starts_before_start_s": True,
+        "ends_after_end_s": False,
+    }
+    assert out["segments"][1]["boundary_overlap"]["ends_after_end_s"] is True
+    assert out["segments"][0]["speaker"] == "Speaker 0"
+    assert out["segments"][1]["speaker"] == "Speaker 1"
+
+
+def test_read_segments_paginates_long_single_speaker_without_omissions(fake_http):
+    words = [
+        _word(f"w{i}", i * 0.1, i * 0.1 + 0.05)
+        for i in range(300)
+    ]
+    _install_transcript(fake_http, words)
+
+    pages = []
+    cursor = None
+    while True:
+        page = run(mcp_proxy.read_transcript_segments(
+            "job-1", cursor=cursor, max_segments=2, include_words=True
+        ))
+        pages.append(page)
+        if not page["has_more"]:
+            break
+        cursor = page["next_cursor"]
+
+    ids = [segment["segment_id"] for page in pages for segment in page["segments"]]
+    assert len(pages) > 2
+    assert len(ids) == len(set(ids))
+    returned_words = [
+        word["text"]
+        for page in pages
+        for segment in page["segments"]
+        for word in segment["words"]
+    ]
+    assert returned_words == [word["text"] for word in words]
+    assert all(page["returned_segment_count"] <= 2 for page in pages)
+
+
+def test_read_segments_response_size_is_bounded_and_words_are_opt_in(fake_http):
+    _install_transcript(fake_http, [
+        _word("x" * 1000, i, i + 0.5)
+        for i in range(150)
+    ])
+
+    page = run(mcp_proxy.read_transcript_segments(
+        "job-1", max_segments=100, include_words=True
+    ))
+
+    assert mcp_proxy._response_size(page) <= mcp_proxy.MAX_SEGMENT_RESPONSE_BYTES
+    assert page["has_more"] is True
+    assert all("words" in segment for segment in page["segments"])
+    assert page["next_cursor"]
+
+
+def test_read_segments_oversized_source_segment_is_explicit_and_stops(fake_http):
+    _install_transcript(fake_http, [_word("x" * 70000, 0, 1)])
+
+    out = run(mcp_proxy.read_transcript_segments("job-1"))
+
+    assert out["error"] == "segment_exceeds_response_limit"
+    assert out["blocked_segment_id"]
+    assert out["has_more"] is False
+    assert out["next_cursor"] is None
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "error"),
+    [
+        ({"start_s": -1}, "invalid_time_range"),
+        ({"end_s": float("inf")}, "invalid_time_range"),
+        ({"start_s": 2, "end_s": 2}, "invalid_time_range"),
+        ({"max_segments": 0}, "invalid_pagination"),
+        ({"max_segments": True}, "invalid_pagination"),
+        ({"include_words": "yes"}, "invalid_option"),
+        ({"cursor": "not a cursor"}, "invalid_cursor"),
+    ],
+)
+def test_read_segments_rejects_invalid_arguments(fake_http, kwargs, error):
+    assert run(mcp_proxy.read_transcript_segments("job-1", **kwargs))["error"] == error
+    assert fake_http.requests == []
+
+
+def test_read_segments_rejects_incompatible_and_stale_cursors(fake_http):
+    _install_transcript(fake_http, [_word(f"w{i}", i, i + 0.5) for i in range(10)])
+    first = run(mcp_proxy.read_transcript_segments("job-1", max_segments=1))
+    assert run(mcp_proxy.read_transcript_segments(
+        "job-1", cursor=first["next_cursor"], max_segments=2
+    ))["error"] == "cursor_mismatch"
+    assert run(mcp_proxy.read_transcript_segments(
+        "job-1", cursor=first["next_cursor"], max_segments=1, start_s=0
+    ))["error"] == "cursor_mismatch"
+
+    _install_transcript(fake_http, [_word("changed", 0, 1)])
+    assert run(mcp_proxy.read_transcript_segments(
+        "job-1", cursor=first["next_cursor"], max_segments=1
+    ))["error"] == "cursor_mismatch"
+
+
+@pytest.mark.parametrize(
+    ("job_status", "expected_error"),
+    [
+        ("queued", "job_not_complete"),
+        ("complete-ish", "unknown_job_status"),
+        ("error", "job_failed"),
+    ],
+)
+def test_read_segments_does_not_read_incomplete_or_unknown_jobs(fake_http, job_status, expected_error):
+    _install_transcript(fake_http, [], status=job_status)
+    out = run(mcp_proxy.read_transcript_segments("job-1"))
+    assert out["error"] == expected_error
+    assert len(fake_http.requests) == 1
+    assert "preview" not in fake_http.requests[0]["url"]
+
+
+def test_read_segments_reports_missing_and_malformed_artifacts(fake_http):
+    fake_http.responses["/api/jobs/job-1"] = {"status": "complete"}
+    unavailable = run(mcp_proxy.read_transcript_segments("job-1"))
+    assert unavailable["error"] == "timing_unavailable"
+    assert "plaintext-only" in unavailable["message"]
+
+    _install_transcript(fake_http, [_word("hello", 0, 1)])
+    fake_http.responses["/api/preview/job-1/json"] = {
+        "content": '{"words":', "filename": "bad.json"
+    }
+    assert run(mcp_proxy.read_transcript_segments("job-1"))["error"] == "malformed_timestamped_artifact"
+
+    _install_transcript(fake_http, [{"text": "broken", "start": float("nan"), "end": 1, "speaker": None}])
+    assert run(mcp_proxy.read_transcript_segments("job-1"))["error"] == "malformed_timestamped_artifact"
+
+
+def test_read_segments_never_submits_or_writes(fake_http, tmp_path, monkeypatch):
+    _install_transcript(fake_http, [_word("hello", 0, 1)])
+    monkeypatch.setattr(mcp_proxy, "OUTPUTS_DIR", tmp_path)
+    before = list(tmp_path.iterdir())
+
+    run(mcp_proxy.read_transcript_segments("job-1"))
+
+    assert all(request["method"] == "GET" for request in fake_http.requests)
+    assert list(tmp_path.iterdir()) == before
+
+
+def test_get_job_adds_bounded_timestamped_preview(fake_http):
+    words = [_word(f"word{i}", i, i + 0.3) for i in range(5)]
+    _install_transcript(fake_http, words)
+    fake_http.responses["/api/preview/job-1/txt"] = {"content": "word0 word1"}
+
+    out = run(mcp_proxy.get_job("job-1"))
+
+    assert out["timestamped_transcript"]["available"] is True
+    assert out["timestamped_transcript"]["time_unit"] == "seconds"
+    assert out["timestamped_transcript"]["segments"][0]["text"] == "word0 word1 word2 word3 word4"
+    assert "words" not in out["timestamped_transcript"]["segments"][0]
+
+
+def test_list_jobs_adds_lightweight_timing_availability(fake_http):
+    fake_http.responses["/api/jobs"] = [
+        {"id": "job-1", "status": "complete", "files": {"json": "words.json"}},
+        {"id": "job-2", "status": "complete", "files": {"txt": "plain.txt"}},
+    ]
+
+    out = run(mcp_proxy.list_jobs())
+
+    assert [job["timestamped_transcript_available"] for job in out["jobs"]] == [True, False]
+
+
+def test_list_audio_files_reports_timing_availability(tmp_path, monkeypatch):
+    uploads = tmp_path / "uploads"
+    uploads.mkdir()
+    (uploads / "interview.mp3").write_bytes(b"synthetic")
+    monkeypatch.setattr(mcp_proxy, "UPLOADS_DIR", uploads)
+    monkeypatch.setattr(mcp_proxy, "_probe_duration", lambda _path: 10.0)
+    monkeypatch.setattr(mcp_proxy, "_load_jobs_index", lambda: [{
+        "id": "job-1",
+        "filename": "interview.mp3",
+        "group": "MCP",
+        "status": "complete",
+        "files": {"json": "words.json"},
+    }])
+
+    out = mcp_proxy.list_audio_files()
+
+    assert out["files"][0]["timestamped_transcript_available"] is True
+    assert out["files"][0]["job_ids"] == ["job-1"]
+
+
+def test_legacy_chunk_keeps_character_offset_semantics(tmp_path, monkeypatch):
+    transcript = tmp_path / "MCP" / "job-legacy" / "interview.txt"
+    transcript.parent.mkdir(parents=True)
+    transcript.write_text("กิ hello", encoding="utf-8")
+    monkeypatch.setattr(mcp_proxy, "OUTPUTS_DIR", tmp_path)
+
+    out = mcp_proxy.read_transcript_chunk("job-legacy", start_char=2, max_chars=5)
+
+    assert out["start_char"] == 2
+    assert out["end_char_exclusive"] == 7
+    assert out["text"] == " hell"
+
+
+def test_get_job_does_not_treat_unknown_status_as_done(fake_http):
+    fake_http.responses["/api/jobs/job-unknown"] = {"status": "complete-ish"}
+
+    out = run(mcp_proxy.get_job("job-unknown"))
+
+    assert out["status"] == "unknown"
+    assert out["job_status"] == "complete-ish"
+    assert len(fake_http.requests) == 1

@@ -447,8 +447,12 @@ async def _fetch_segment_source(job_id: str) -> tuple[dict | None, dict | None, 
             )
             if preview_response.status_code == 404:
                 return job, None, {
-                    "error": "timestamped_artifact_unavailable",
-                    "message": "The completed job has no readable JSON timestamp artifact.",
+                    "error": "timing_unavailable",
+                    "message": (
+                        "No readable JSON timestamp artifact is available; plaintext-only "
+                        "transcripts have no timing and timestamps were not estimated."
+                    ),
+                    "timing_available": False,
                 }
             preview_response.raise_for_status()
             envelope = preview_response.json()
@@ -485,8 +489,21 @@ async def _fetch_segment_source(job_id: str) -> tuple[dict | None, dict | None, 
             "error": "malformed_timestamped_artifact",
             "message": "Transcript JSON must contain info, speakers, and words fields of the expected types.",
         }
+    info = payload["info"]
+    if (
+        ("language" in info and info["language"] is not None and not isinstance(info["language"], str))
+        or any(
+            key in info and info[key] is not None and not _valid_time_bound(info[key])
+            for key in ("language_probability", "duration")
+        )
+    ):
+        return job, None, {
+            "error": "malformed_timestamped_artifact",
+            "message": "Transcript info contains an invalid language, probability, or duration value.",
+        }
 
     normalized_words = []
+    previous_start = previous_end = -1
     for index, word in enumerate(payload["words"]):
         if (
             not isinstance(word, dict)
@@ -501,8 +518,16 @@ async def _fetch_segment_source(job_id: str) -> tuple[dict | None, dict | None, 
                 "error": "malformed_timestamped_artifact",
                 "message": f"Transcript word {index} has invalid text, timestamps, or speaker label.",
             }
+        if word["start"] < previous_start or word["end"] < previous_end:
+            return job, None, {
+                "error": "malformed_timestamped_artifact",
+                "message": f"Transcript word {index} is out of timestamp order.",
+            }
+        previous_start, previous_end = word["start"], word["end"]
         normalized_words.append({
-            **word,
+            "text": word["text"],
+            "start": word["start"],
+            "end": word["end"],
             "speaker": word.get("speaker"),
         })
     return job, {
@@ -657,7 +682,8 @@ async def transcribe_audio(
     model list and asks you to re-call with a valid model.
 
     The job runs on the app's existing async queue (one GPU job at a time), so it
-    returns immediately with a job_id. Poll get_job(job_id) until status == 'done'.
+    returns immediately with a job_id. Poll get_job(job_id) until status == 'done',
+    then prefer read_transcript_segments(job_id) for timestamp-aware retrieval.
 
     Args:
         audio_path: Path to the audio file. Absolute, or a name resolved under the
@@ -841,6 +867,25 @@ async def get_job(job_id: str) -> dict:
 
     duration_s = job.get("duration")
     timestamped_available = bool((files.get("json") if isinstance(files, dict) else None))
+    timestamped_preview = {
+        "available": timestamped_available,
+        "source": "app_json_preview" if timestamped_available else None,
+        "tool": "read_transcript_segments",
+        "time_unit": "seconds",
+        "segments": [],
+    }
+    if not timestamped_available:
+        timestamped_preview["warning"] = "No JSON timestamp artifact is listed for this job."
+    if timestamped_available:
+        preview = await read_transcript_segments(job_id, max_segments=3)
+        if preview.get("error"):
+            timestamped_preview["available"] = False
+            timestamped_preview["warning"] = preview["message"]
+        else:
+            timestamped_preview.update({
+                key: preview[key]
+                for key in ("segments", "returned_coverage", "has_more", "next_cursor")
+            })
     execution = job.get("execution") or {}
     transcription_exec = execution.get("transcription") or {}
     diarization_exec = execution.get("diarization") or {}
@@ -871,12 +916,7 @@ async def get_job(job_id: str) -> dict:
         "srt_path": files.get("srt"),
         "json_path": files.get("json"),
         "audio_path": job.get("audio_path") or files.get("audio"),
-        "timestamped_transcript": {
-            "available": timestamped_available,
-            "source": "app_json_preview" if timestamped_available else None,
-            "tool": "read_transcript_segments",
-            "time_unit": "seconds",
-        },
+        "timestamped_transcript": timestamped_preview,
     }
 
 
@@ -1059,7 +1099,8 @@ async def read_transcript_segments(
     interval overlaps that window, and is returned whole when it crosses a
     boundary. Derived segments break on speaker changes, pauses over 1.5 s,
     5-second duration, 80 words, or 240 joined text characters. Thai/CJK
-    joining follows the app's script-aware rule (no inserted spaces).
+    joining follows the app's script-aware rule (no inserted spaces). Source
+    tokens are never split; an individually oversized segment is reported.
 
     Continue with next_cursor unchanged. Cursors are tied to the source content,
     time bounds, page size, and include_words option. Plaintext-only artifacts
@@ -1196,12 +1237,27 @@ async def read_transcript_segments(
             "coverage_semantics": boundary_note,
             "segments": returned_segments,
             "returned_segment_count": len(returned_segments),
-            "warnings": [boundary_note] if normalized_start is not None or normalized_end is not None else [],
+            "warnings": [
+                "Segment boundaries are derived from stored word records; original segment boundaries were unavailable.",
+                *([boundary_note] if normalized_start is not None or normalized_end is not None else []),
+            ],
             "has_more": has_more,
             "next_cursor": _encode_segment_cursor(
                 content_hash, next_index, normalized_start, normalized_end,
                 max_segments, include_words,
             ) if has_more and next_index is not None else None,
+        }
+
+    metadata_response = make_response(
+        [], bool(candidates), candidates[0][0] if candidates else None
+    )
+    if _response_size(metadata_response) > MAX_SEGMENT_RESPONSE_BYTES:
+        return {
+            "error": "response_metadata_exceeds_size_limit",
+            "message": "Transcript metadata exceeds the configured response-size limit.",
+            "max_response_bytes": MAX_SEGMENT_RESPONSE_BYTES,
+            "has_more": False,
+            "next_cursor": None,
         }
 
     selected: list[dict] = []
