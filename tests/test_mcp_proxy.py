@@ -516,12 +516,35 @@ def test_get_job_adds_bounded_timestamped_preview(fake_http):
     _install_transcript(fake_http, words)
     fake_http.responses["/api/preview/job-1/txt"] = {"content": "word0 word1"}
 
-    out = run(mcp_proxy.get_job("job-1"))
+    out = run(mcp_proxy.get_job("job-1", include_preview=True))
 
     assert out["timestamped_transcript"]["available"] is True
     assert out["timestamped_transcript"]["time_unit"] == "seconds"
     assert out["timestamped_transcript"]["segments"][0]["text"] == "word0 word1 word2 word3 word4"
     assert "words" not in out["timestamped_transcript"]["segments"][0]
+    assert out["transcript"] == "word0 word1"
+    assert out["truncated"] is False
+    assert out["response_bytes"] == mcp_proxy._response_size(out)
+
+
+def test_get_job_default_is_metadata_only(fake_http):
+    _install_transcript(fake_http, [_word("private transcript text", 0, 1)])
+    fake_http.responses["/api/preview/job-1/txt"] = {
+        "content": "private plaintext transcript"
+    }
+
+    out = run(mcp_proxy.get_job("job-1"))
+
+    assert [request["url"] for request in fake_http.requests] == [
+        f"{mcp_proxy.TRANSCRIBER_URL}/api/jobs/job-1"
+    ]
+    assert "private transcript text" not in json.dumps(out)
+    assert "private plaintext transcript" not in json.dumps(out)
+    assert out["timestamped_transcript_available"] is True
+    assert out["transcript_guidance"].startswith("Use read_transcript_segments")
+    assert "transcript" not in out
+    assert "truncated" not in out
+    assert out["response_bytes"] == mcp_proxy._response_size(out)
 
 
 def test_list_jobs_adds_lightweight_timing_availability(fake_http):
@@ -533,6 +556,78 @@ def test_list_jobs_adds_lightweight_timing_availability(fake_http):
     out = run(mcp_proxy.list_jobs())
 
     assert [job["timestamped_transcript_available"] for job in out["jobs"]] == [True, False]
+
+
+def test_list_jobs_paginates_in_stable_order_without_omissions(fake_http):
+    fake_http.responses["/api/jobs"] = [
+        {
+            "id": f"job-{i:02}",
+            "created_at": f"2026-01-{(i + 1) // 2:02}",
+            "filename": f"file-{i}",
+        }
+        for i in range(1, 26)
+    ][::-1]
+
+    first = run(mcp_proxy.list_jobs(limit=100))
+    second = run(mcp_proxy.list_jobs(limit=100, cursor=first["next_cursor"]))
+
+    assert first["count"] == second["count"] == 25
+    assert len(first["jobs"]) == 20
+    assert first["has_more"] is True
+    assert second["has_more"] is False
+    assert second["next_cursor"] is None
+    ids = [job["id"] for job in first["jobs"] + second["jobs"]]
+    assert ids == [f"job-{i:02}" for i in range(1, 26)]
+    assert len(ids) == len(set(ids))
+    assert first["response_bytes"] == mcp_proxy._response_size(first)
+    assert second["response_bytes"] == mcp_proxy._response_size(second)
+    assert first["response_bytes"] <= mcp_proxy.MAX_LIST_JOBS_RESPONSE_BYTES
+    assert second["response_bytes"] <= mcp_proxy.MAX_LIST_JOBS_RESPONSE_BYTES
+    assert all(request["url"].endswith("/api/jobs") for request in fake_http.requests)
+
+
+def test_list_jobs_cursor_rejects_different_filters(fake_http):
+    fake_http.responses["/api/jobs"] = [
+        {"id": f"job-{i}", "created_at": f"2026-01-{i:02}", "group": "alpha"}
+        for i in range(1, 8)
+    ]
+
+    first = run(mcp_proxy.list_jobs(group="alpha", limit=2))
+    out = run(mcp_proxy.list_jobs(group="beta", limit=2, cursor=first["next_cursor"]))
+
+    assert out["error"] == "cursor_filter_mismatch"
+    assert "different filters" in out["message"]
+    assert out["response_bytes"] == mcp_proxy._response_size(out)
+
+
+def test_list_jobs_oversized_entry_returns_explicit_error(fake_http):
+    fake_http.responses["/api/jobs"] = [
+        {"id": "job-large", "filename": "synthetic-" + ("x" * 9000)}
+    ]
+
+    out = run(mcp_proxy.list_jobs())
+
+    assert out["error"] == "item_exceeds_budget"
+    assert "group" in out["suggested_filter"]
+    assert out["response_bytes"] == mcp_proxy._response_size(out)
+    assert out["response_bytes"] <= mcp_proxy.MAX_LIST_JOBS_RESPONSE_BYTES
+
+
+def test_list_jobs_stops_at_whole_entry_byte_budget(fake_http):
+    fake_http.responses["/api/jobs"] = [
+        {"id": f"job-{i}", "created_at": f"2026-01-0{i}", "filename": "x" * 4500}
+        for i in (1, 2)
+    ]
+
+    first = run(mcp_proxy.list_jobs(limit=2))
+    second = run(mcp_proxy.list_jobs(limit=2, cursor=first["next_cursor"]))
+
+    assert len(first["jobs"]) == len(second["jobs"]) == 1
+    assert first["has_more"] is True
+    assert second["has_more"] is False
+    assert first["response_bytes"] <= mcp_proxy.MAX_LIST_JOBS_RESPONSE_BYTES
+    assert second["response_bytes"] <= mcp_proxy.MAX_LIST_JOBS_RESPONSE_BYTES
+    assert first["jobs"][0]["id"] != second["jobs"][0]["id"]
 
 
 def test_list_audio_files_reports_timing_availability(tmp_path, monkeypatch):

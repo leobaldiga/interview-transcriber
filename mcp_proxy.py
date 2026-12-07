@@ -56,6 +56,8 @@ MAX_SEGMENT_DURATION_S = 5.0
 MAX_SEGMENT_TEXT_CHARS = 240
 MAX_SEGMENT_WORDS = 80
 SEGMENT_PAUSE_S = 1.5
+MAX_LIST_JOBS_RESPONSE_BYTES = 8192
+MAX_LIST_JOBS_LIMIT = 20
 MAX_SEARCH_RESPONSE_BYTES = 12 * 1024
 MAX_SEARCH_TRANSCRIPTS = 50
 MAX_SEARCH_SOURCE_BYTES = 50 * 1024 * 1024
@@ -429,6 +431,53 @@ def _decode_segment_cursor(cursor: str) -> dict | None:
 
 def _response_size(value: dict) -> int:
     return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+
+def _with_response_bytes(value: dict) -> dict:
+    """Add the serialized UTF-8 size of a response, including the size field."""
+    value["response_bytes"] = 0
+    while True:
+        size = _response_size(value)
+        if value["response_bytes"] == size:
+            return value
+        value["response_bytes"] = size
+
+
+def _encode_jobs_cursor(
+    group_filter: str | None,
+    filename_filter: str | None,
+    created_at: str,
+    job_id: str,
+) -> str:
+    data = {
+        "v": 1,
+        "group": group_filter,
+        "filename": filename_filter,
+        "created_at": created_at,
+        "id": job_id,
+    }
+    return base64.urlsafe_b64encode(
+        json.dumps(data, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    ).decode("ascii").rstrip("=")
+
+
+def _decode_jobs_cursor(cursor: str) -> dict | None:
+    if not cursor or len(cursor) > 2048 or not re.fullmatch(r"[A-Za-z0-9_-]+", cursor):
+        return None
+    try:
+        padded = cursor + "=" * (-len(cursor) % 4)
+        value = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
+    except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if (
+        not isinstance(value, dict)
+        or value.get("v") != 1
+        or not isinstance(value.get("created_at"), str)
+        or not isinstance(value.get("id"), str)
+    ):
+        return None
+    return value
+
 
 
 def _search_response(value: dict) -> dict:
@@ -882,75 +931,57 @@ async def transcribe_audio(
 
 
 @mcp.tool()
-async def get_job(job_id: str) -> dict:
+async def get_job(job_id: str, include_preview: bool = False) -> dict:
     """Get status + result of a transcription job. Poll until status == 'done'.
 
     Maps the app's job statuses (queued / transcribing / diarizing / merging /
     building_outputs / complete / error) to running / done / error.
 
-    When done, includes:
-      transcript        - short plaintext preview (capped at MAX_TRANSCRIPT_CHARS;
-                          call read_transcript_segments(job_id) for timed text or
-                          read_transcript_chunk(job_id) for legacy plaintext)
-      transcript_path   - outputs/<group>/<job_id>/<stem>.txt
-      srt_path, json_path
-      language, duration_s, num_speakers, whisper_model
+    By default, completed jobs return metadata only; transcript content belongs
+    to read_transcript_segments(job_id). Set include_preview=True to also return
+    the legacy bounded plaintext and timestamped previews.
     """
     try:
         async with httpx.AsyncClient(timeout=10.0) as c:
             r = await c.get(f"{TRANSCRIBER_URL}/api/jobs/{job_id}")
             if r.status_code == 404:
-                return {"status": "error", "error": f"Unknown job_id: {job_id}"}
+                return _with_response_bytes({
+                    "status": "error", "error": f"Unknown job_id: {job_id}"
+                })
             r.raise_for_status()
             job = r.json()
     except Exception as e:
-        return {"status": "error", "error": f"Failed to fetch job: {type(e).__name__}: {e}"}
+        return _with_response_bytes({
+            "status": "error",
+            "error": f"Failed to fetch job: {type(e).__name__}: {e}",
+        })
 
     status = job.get("status", "")
     if status in ("queued", "transcribing", "diarizing", "merging", "building_outputs"):
-        return {
+        return _with_response_bytes({
             "job_id": job_id,
             "status": "running",
             "step": job.get("step"),
             "filename": job.get("filename"),
-        }
+        })
     if status == "error":
-        return {
+        return _with_response_bytes({
             "job_id": job_id,
             "status": "error",
             "error": job.get("error") or "job failed",
             "step": job.get("step"),
-        }
+        })
     if status != "complete":
-        return {
+        return _with_response_bytes({
             "job_id": job_id,
             "status": "unknown",
             "job_status": status or None,
             "step": job.get("step"),
             "filename": job.get("filename"),
             "warning": "Unrecognized job status; job was not treated as complete.",
-        }
+        })
 
-    # status == "complete" — fetch the transcript text.
-    transcript = ""
     files = job.get("files", {}) or {}
-    try:
-        async with httpx.AsyncClient(timeout=15.0) as c:
-            pr = await c.get(f"{TRANSCRIBER_URL}/api/preview/{job_id}/txt")
-            if pr.status_code == 200:
-                transcript = pr.json().get("content", "")
-    except Exception:
-        pass
-
-    truncated = False
-    if len(transcript) > MAX_TRANSCRIPT_CHARS:
-        transcript = (
-            transcript[:MAX_TRANSCRIPT_CHARS]
-            + f"\n...[preview truncated ({len(transcript) - MAX_TRANSCRIPT_CHARS} more chars); "
-            f"call read_transcript_chunk('{job_id}', start_char=0) to read the full transcript]"
-        )
-        truncated = True
-
     duration_s = job.get("duration")
     timestamped_available = bool((files.get("json") if isinstance(files, dict) else None))
     timestamped_preview = {
@@ -962,20 +993,10 @@ async def get_job(job_id: str) -> dict:
     }
     if not timestamped_available:
         timestamped_preview["warning"] = "No JSON timestamp artifact is listed for this job."
-    if timestamped_available:
-        preview = await read_transcript_segments(job_id, max_segments=3)
-        if preview.get("error"):
-            timestamped_preview["available"] = False
-            timestamped_preview["warning"] = preview["message"]
-        else:
-            timestamped_preview.update({
-                key: preview[key]
-                for key in ("segments", "returned_coverage", "has_more", "next_cursor")
-            })
     execution = job.get("execution") or {}
     transcription_exec = execution.get("transcription") or {}
     diarization_exec = execution.get("diarization") or {}
-    return {
+    result = {
         "job_id": job_id,
         "status": "done",
         "filename": job.get("filename"),
@@ -996,24 +1017,68 @@ async def get_job(job_id: str) -> dict:
                 if diarization_exec.get(k) is not None
             },
         },
-        "transcript": transcript,
-        "truncated": truncated,
         "transcript_path": files.get("txt"),
         "srt_path": files.get("srt"),
         "json_path": files.get("json"),
         "audio_path": job.get("audio_path") or files.get("audio"),
+        "timestamped_transcript_available": timestamped_available,
         "timestamped_transcript": timestamped_preview,
+        "transcript_guidance": (
+            "Use read_transcript_segments(job_id) to retrieve timestamped transcript content."
+            if timestamped_available
+            else "No timestamped transcript is listed for this job."
+        ),
     }
+    if include_preview:
+        transcript = ""
+        try:
+            async with httpx.AsyncClient(timeout=15.0) as c:
+                pr = await c.get(f"{TRANSCRIBER_URL}/api/preview/{job_id}/txt")
+                if pr.status_code == 200:
+                    transcript = pr.json().get("content", "")
+        except Exception:
+            pass
+
+        truncated = False
+        if len(transcript) > MAX_TRANSCRIPT_CHARS:
+            transcript = (
+                transcript[:MAX_TRANSCRIPT_CHARS]
+                + f"\n...[preview truncated ({len(transcript) - MAX_TRANSCRIPT_CHARS} more chars); "
+                f"call read_transcript_chunk('{job_id}', start_char=0) to read the full transcript]"
+            )
+            truncated = True
+        result["transcript"] = transcript
+        result["truncated"] = truncated
+
+        if timestamped_available:
+            preview = await read_transcript_segments(job_id, max_segments=3)
+            if preview.get("error"):
+                timestamped_preview["available"] = False
+                timestamped_preview["warning"] = preview["message"]
+            else:
+                timestamped_preview.update({
+                    key: preview[key]
+                    for key in ("segments", "returned_coverage", "has_more", "next_cursor")
+                })
+    return _with_response_bytes(result)
 
 
 @mcp.tool()
-async def list_jobs(group: str = "", filename_contains: str = "") -> dict:
+async def list_jobs(
+    group: str = "",
+    filename_contains: str = "",
+    limit: int = 5,
+    cursor: str = "",
+) -> dict:
     """List transcription jobs known to the app (lightweight: no transcript bodies).
 
     Each entry has id, filename, group, status, language, duration, num_speakers,
-    created_at, completed_at, and timestamped transcript availability. Use
-    read_transcript_segments(id) for timestamp-aware retrieval, or
-    read_transcript_chunk(id) for legacy plaintext character offsets.
+    created_at, completed_at, and timestamped transcript availability. Results
+    are ordered by created_at then id, ascending. Use the opaque next_cursor
+    unchanged to fetch the next page; cursors are bound to the active filters.
+    The limit defaults to 5 and is clamped to 1–20. Each complete response is
+    limited to 8192 UTF-8 bytes; an entry that cannot fit is returned as an
+    explicit item_exceeds_budget error.
 
     IMPORTANT for efficiency: narrow with `group` and/or `filename_contains`
     instead of listing every job and scanning it yourself. Call list_groups()
@@ -1024,6 +1089,8 @@ async def list_jobs(group: str = "", filename_contains: str = "") -> dict:
         group: Optional. Only return jobs in this group (case-insensitive exact match).
         filename_contains: Optional. Only return jobs whose filename contains this
             substring (case-insensitive).
+        limit: Maximum number of entries to return (default 5, clamped to 1–20).
+        cursor: Opaque continuation token returned as next_cursor.
     """
     try:
         async with httpx.AsyncClient(timeout=10.0) as c:
@@ -1031,7 +1098,9 @@ async def list_jobs(group: str = "", filename_contains: str = "") -> dict:
             r.raise_for_status()
             jobs = r.json()
     except Exception as e:
-        return {"error": f"Failed to list jobs: {type(e).__name__}: {e}"}
+        return _with_response_bytes({
+            "error": f"Failed to list jobs: {type(e).__name__}: {e}"
+        })
 
     group_norm = group.strip().lower() if group else None
     needle = filename_contains.strip().lower() if filename_contains else None
@@ -1039,30 +1108,99 @@ async def list_jobs(group: str = "", filename_contains: str = "") -> dict:
         jobs = [j for j in jobs if (j.get("group") or "").strip().lower() == group_norm]
     if needle is not None:
         jobs = [j for j in jobs if needle in (j.get("filename") or "").lower()]
+    matching_count = len(jobs)
 
-    return {
-        "group_filter": group or None,
-        "filename_filter": filename_contains or None,
-        "count": len(jobs),
-        "jobs": [
-            {
-                "id": j.get("id"),
-                "filename": j.get("filename"),
-                "group": j.get("group"),
-                "status": j.get("status"),
-                "language": j.get("language"),
-                "duration": j.get("duration"),
-                "num_speakers": j.get("num_speakers"),
-                "created_at": j.get("created_at"),
-                "completed_at": j.get("completed_at"),
-                "timestamped_transcript_available": bool(
-                    (j.get("files") or {}).get("json")
-                    if isinstance(j.get("files"), dict) else False
-                ),
-            }
-            for j in jobs
-        ],
-    }
+    decoded_cursor = None
+    if cursor:
+        decoded_cursor = _decode_jobs_cursor(cursor)
+        if decoded_cursor is None:
+            return _with_response_bytes({
+                "error": "invalid_cursor",
+                "message": "The cursor is invalid. Restart pagination without a cursor.",
+            })
+        if (
+            decoded_cursor.get("group") != group_norm
+            or decoded_cursor.get("filename") != needle
+        ):
+            return _with_response_bytes({
+                "error": "cursor_filter_mismatch",
+                "message": "The cursor was created with different filters. Restart pagination.",
+            })
+
+    def sort_key(job: dict) -> tuple[str, str]:
+        return str(job.get("created_at") or ""), str(job.get("id") or "")
+
+    jobs = sorted(jobs, key=sort_key)
+    if decoded_cursor is not None:
+        after = (decoded_cursor["created_at"], decoded_cursor["id"])
+        jobs = [job for job in jobs if sort_key(job) > after]
+
+    try:
+        page_limit = max(1, min(MAX_LIST_JOBS_LIMIT, int(limit)))
+    except (TypeError, ValueError):
+        page_limit = 5
+
+    entries = [
+        {
+            "id": j.get("id"),
+            "filename": j.get("filename"),
+            "group": j.get("group"),
+            "status": j.get("status"),
+            "language": j.get("language"),
+            "duration": j.get("duration"),
+            "num_speakers": j.get("num_speakers"),
+            "created_at": j.get("created_at"),
+            "completed_at": j.get("completed_at"),
+            "timestamped_transcript_available": bool(
+                (j.get("files") or {}).get("json")
+                if isinstance(j.get("files"), dict) else False
+            ),
+        }
+        for j in jobs
+    ]
+    group_filter = group or None
+    filename_filter = filename_contains or None
+
+    def response_for(page: list[dict], has_more: bool) -> dict:
+        next_cursor = None
+        if has_more and page:
+            last = page[-1]
+            next_cursor = _encode_jobs_cursor(
+                group_norm, needle, str(last.get("created_at") or ""), str(last.get("id") or "")
+            )
+        return _with_response_bytes({
+            "group_filter": group_filter,
+            "filename_filter": filename_filter,
+            "count": matching_count,
+            "jobs": page,
+            "has_more": has_more,
+            "next_cursor": next_cursor,
+        })
+
+    page: list[dict] = []
+    for index, entry in enumerate(entries[:page_limit]):
+        candidate_page = page + [entry]
+        has_more = index < len(entries) - 1
+        candidate = response_for(candidate_page, has_more)
+        if candidate["response_bytes"] > MAX_LIST_JOBS_RESPONSE_BYTES:
+            if not page:
+                return _with_response_bytes({
+                    "error": "item_exceeds_budget",
+                    "message": "A job entry cannot fit within the 8192-byte response budget.",
+                    "suggested_filter": "Narrow with group and/or filename_contains.",
+                })
+            break
+        page.append(entry)
+
+    has_more = len(page) < len(entries)
+    response = response_for(page, has_more)
+    if response["response_bytes"] > MAX_LIST_JOBS_RESPONSE_BYTES:
+        return _with_response_bytes({
+            "error": "item_exceeds_budget",
+            "message": "A job entry cannot fit within the 8192-byte response budget.",
+            "suggested_filter": "Narrow with group and/or filename_contains.",
+        })
+    return response
 
 
 @mcp.tool()
