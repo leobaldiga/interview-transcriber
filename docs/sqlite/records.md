@@ -1,0 +1,493 @@
+# SQLite shared records and interface types (typed appendix)
+
+Status: **proposed declarations for tasks 02–10.** Dependency-free
+(`dataclasses`/`typing` only) so every task imports the same shapes instead of
+inventing its own. Nothing here is implemented; `records.py` does not exist at
+this head. Semantics, ownership and transaction boundaries live in
+`docs/sqlite/contracts.md` (§3, §4, §5, §9, §10); this file defines *shape*:
+required fields, optionality, defaults, identifiers and versioning.
+
+Conventions used below
+
+- `T | None = None` means the field is optional and defaults to absent.
+- `xm` = `field(default_factory=Missing)`-style not-supplied marker is only used
+  where §3.4 needs "omitted" to differ from "explicit None"; that sentinel is
+  `UNSET: Final[object] = object()` defined in `records.py`.
+- `us` = integer UTC epoch microseconds (internal). Public/import boundaries use
+  ISO-8601 UTC strings with microseconds; both are preserved on import.
+- All records are frozen value types except `*Draft` inputs and report
+  accumulators.
+- Schema/record versioning: `SCHEMA_VERSION` (DB) and `REPORT_SCHEMA_VERSION`
+  (import report) are integers; `settings_schema_version` is stored per job/run
+  so old JSON can be reinterpreted rather than guessed.
+- Identifiers: `public_id` is the user-visible job ID (legacy-compatible,
+  unchanged). `group_id`, `recording_id`, `run_id`, `revision_id`, `speaker_id`,
+  `artifact_id`, `import_id` are UUID strings. `id` inside artifact/segment
+  records is the artifact/speaker ID when it appears alone.
+
+## 1. Catalog: jobs, runs, groups
+
+```python
+JobStatus = Literal["queued","transcribing","diarizing","merging",
+                    "building_outputs","complete","failed","interrupted",
+                    "canceled","cancel_requested"]
+
+@dataclass(frozen=True)
+class JobDraft:
+    filename: str                        # display/original name, NOT a path
+    settings_json: str                   # canonical JSON text, versioned
+    settings_schema_version: int
+    public_id: str | None = None         # None -> repository allocates
+    recording_id: str | None = None
+    group_id: str | None = None          # None -> "Ungrouped"
+    language_code: str | None = None
+    num_speakers: int | None = None
+    created_at_us: int | None = None     # None -> now()
+
+@dataclass(frozen=True)
+class Job:
+    public_id: str
+    status: JobStatus
+    filename: str
+    settings_json: str
+    settings_schema_version: int
+    row_version: int                     # optimistic concurrency token (§3.4)
+    created_at_us: int
+    recording_id: str | None = None
+    group_id: str | None = None
+    language_code: str | None = None
+    language_probability: float | None = None   # retained as produced, unrounded
+    num_speakers: int | None = None
+    completed_at_us: int | None = None
+    error_code: str | None = None
+    error_summary: str | None = None
+    current_run_id: str | None = None
+    current_revision_id: str | None = None
+    deletion_state: Literal["cleanup_pending"] | None = None
+
+@dataclass(frozen=True)
+class JobSummary:                        # list surface; never carries segments
+    public_id: str
+    status: JobStatus
+    filename: str
+    created_at_us: int
+    group_id: str | None = None
+    language_code: str | None = None
+    num_speakers: int | None = None
+    duration_s: float | None = None      # from selected revision, if any
+    current_revision_id: str | None = None
+    deletion_state: Literal["cleanup_pending"] | None = None
+
+@dataclass(frozen=True)
+class JobQuery:
+    group_id: str | None = None          # None = any group
+    status: tuple[JobStatus, ...] = ()   # empty = any status
+    text: str | None = None              # filename substring, case-insensitive
+    created_from_us: int | None = None
+    created_to_us: int | None = None
+    include_deleted: bool = False        # tombstones excluded by default
+    limit: int = 50                      # 1..200, validated
+    cursor: str | None = None            # opaque, bound to this filter set
+    order: Literal["created_desc","created_asc"] = "created_desc"
+
+@dataclass(frozen=True)
+class RunDraft:
+    requested_settings_json: str
+    settings_schema_version: int
+    model_source: str | None = None
+    model_revision: str | None = None
+    model_snapshot_json: str | None = None
+    requested_compute_json: str | None = None
+
+@dataclass(frozen=True)
+class RunResult:                          # written by finish_run
+    status: Literal["complete","failed","interrupted","canceled"]
+    ended_at_us: int
+    observed_compute_json: str | None = None
+    error_code: str | None = None
+    error_summary: str | None = None
+    # complete also requires the caller to have promoted a revision (§5 P3)
+
+@dataclass(frozen=True)
+class Run:
+    id: str
+    job_id: str
+    attempt: int                          # 1-based; unique per job
+    status: JobStatus
+    started_at_us: int | None = None
+    ended_at_us: int | None = None        # NULL == open attempt (ux_runs_one_open)
+    stage: str | None = None
+    requested_settings_json: str | None = None
+    settings_schema_version: int | None = None
+    model_source: str | None = None
+    model_revision: str | None = None
+    model_snapshot_json: str | None = None
+    requested_compute_json: str | None = None
+    observed_compute_json: str | None = None
+    error_code: str | None = None
+    error_summary: str | None = None
+
+@dataclass(frozen=True)
+class Group:
+    id: str
+    name: str
+    created_at_us: int
+    updated_at_us: int
+
+@dataclass(frozen=True)
+class JobEventDraft:                      # append-only diagnostic record
+    kind: str                             # "status","cancel","delete","promote",...
+    at_us: int
+    run_id: str | None = None
+    stage: str | None = None
+    message: str | None = None
+    details_json: str | None = None
+```
+
+## 2. Transcript revisions, segments, speakers
+
+```python
+RevisionOrigin = Literal["machine","structured_edit","text_only_manual",
+                         "text_only_import","legacy_unknown"]
+
+@dataclass(frozen=True)
+class RevisionDraft:
+    origin: RevisionOrigin
+    run_id: str
+    has_timing: bool
+    # timed revisions: segments + speakers; text-only: text_body only
+    segments: tuple["SegmentDraft", ...] = ()
+    speakers: tuple["SpeakerDraft", ...] = ()
+    text_body: str | None = None          # exact text, verbatim, no prefixes
+    parent_revision_id: str | None = None
+    language_code: str | None = None
+    duration_s: float | None = None
+    source_provenance_json: str | None = None   # parent run, selected_at_us, ...
+    unknown_fields_json: str | None = None      # legacy unknowns, retained
+    created_at_us: int | None = None
+
+@dataclass(frozen=True)
+class TranscriptRevision:
+    id: str
+    job_id: str
+    run_id: str
+    origin: RevisionOrigin
+    created_at_us: int
+    has_timing: bool
+    parent_revision_id: str | None = None
+    language_code: str | None = None
+    duration_s: float | None = None
+    num_speakers: int | None = None
+    text_body: str | None = None          # set iff has_timing is False
+    source_provenance_json: str | None = None
+    unknown_fields_json: str | None = None
+
+@dataclass(frozen=True)
+class SpeakerDraft:
+    ordinal: int
+    label: str
+
+@dataclass(frozen=True)
+class Speaker:
+    id: str
+    revision_id: str
+    ordinal: int
+    label: str
+
+@dataclass(frozen=True)
+class SegmentDraft:
+    ordinal: int                          # contiguous from 0 within the revision
+    text: str
+    start_s: float | None = None          # None only for untimed drafts
+    end_s: float | None = None
+    speaker_label: str | None = None      # resolved to speaker_id on insert
+    word_data_json: str | None = None     # timing/probability detail, verbatim
+
+@dataclass(frozen=True)
+class Segment:
+    revision_id: str
+    ordinal: int
+    text: str
+    start_s: float | None = None
+    end_s: float | None = None
+    speaker_id: str | None = None
+    word_data_json: str | None = None
+
+@dataclass(frozen=True)
+class SegmentQuery:
+    start_after_s: float | None = None
+    start_before_s: float | None = None
+    limit: int = 200
+    offset: int = 0                       # segment paging is offset-based,
+                                          # unlike jobs/dictionary cursors
+```
+
+`has_timing=False` with a non-empty `segments` tuple, or `has_timing=True`
+without timing on a segment, is a `ValidationError` (§3.1).
+
+## 3. Artifacts: publication and deletion records
+
+```python
+ArtifactKind = Literal["audio_conversion","transcript_txt","subtitle_srt",
+                       "transcript_json","other"]
+ArtifactState = Literal["staged","published","delete_pending","deleted","missing"]
+
+@dataclass(frozen=True)
+class StagedArtifact:                     # P1/P2 result, outside any transaction
+    kind: ArtifactKind
+    root_id: str
+    relative_path: str                    # unique, immutable final path
+    size_bytes: int
+    sha256: str
+    media_type: str | None = None
+    staging_path: str | None = None       # pre-rename location, for reporting only
+
+@dataclass(frozen=True)
+class Artifact:
+    id: str
+    job_id: str
+    run_id: str
+    kind: ArtifactKind
+    root_id: str
+    relative_path: str
+    generation: int                       # >= 1, monotonic per (job,kind)
+    state: ArtifactState
+    created_at_us: int
+    revision_id: str | None = None        # required unless audio_conversion
+    media_type: str | None = None
+    size_bytes: int | None = None
+    sha256: str | None = None
+    published_at_us: int | None = None
+    deleted_at_us: int | None = None
+
+@dataclass(frozen=True)
+class DeletionTicket:                     # returned by delete_job/delete_group/
+    entity_kind: Literal["job","recording","group"]   # delete_recording
+    entity_id: str
+    deletion_id: int                      # deletion_log.id
+    state: Literal["cleanup_pending","pending","complete"]
+    pending_counts: dict[str, int] = field(default_factory=dict)
+    # {"artifacts": N} / {"jobs": N} / {"media_files": N}
+
+@dataclass(frozen=True)
+class CleanupReport:                      # report-first (§4.6)
+    scanned: int
+    completed: int                        # rows flipped to deleted + unlinked
+    already_missing: int
+    failed: tuple["CleanupFailure", ...] = ()
+    orphans_reported: tuple[str, ...] = ()   # reported, NEVER auto-deleted
+
+@dataclass(frozen=True)
+class CleanupFailure:
+    entity_kind: Literal["job","recording"]
+    entity_id: str
+    root_id: str
+    relative_path: str
+    code: str                             # "permission","io","path_escape","busy"
+    message: str
+```
+
+## 4. Dictionary scope and entries
+
+```python
+@dataclass(frozen=True)
+class DictionaryScope:
+    kind: Literal["global","group"]
+    group_id: str | None = None           # None iff kind == "global"
+    # validation: (kind == "global") == (group_id is None)
+
+@dataclass(frozen=True)
+class DictionaryEntryDraft:
+    source_key: str
+    replacement: str
+    ordinal: int = 0
+
+@dataclass(frozen=True)
+class DictionaryEntry:
+    id: str
+    scope_kind: Literal["global","group"]
+    source_key: str
+    replacement: str
+    ordinal: int
+    group_id: str | None = None
+    created_at_us: int | None = None
+    updated_at_us: int | None = None
+```
+
+Precedence (group over global) is applied by `CatalogService.resolve_dictionary`,
+not by a record field; uniqueness is enforced by the two partial indexes in
+`contracts.md` §11.
+
+## 5. Legacy import records
+
+```python
+@dataclass(frozen=True)
+class LegacySource:
+    root_id: str                          # storage_roots row of kind 'legacy'
+    path: str                             # absolute, operator-supplied
+    kind: Literal["jobs_index","job_json","words_json","txt","srt","directory"]
+
+@dataclass(frozen=True)
+class RootMappings:
+    media: str | None = None
+    artifact: str | None = None
+    work: str | None = None
+    legacy: str | None = None
+    extra: Mapping[str, str] = field(default_factory=dict)   # root_id -> path
+
+# Normalized records: the importer's output, independent of public API shapes.
+@dataclass(frozen=True)
+class LegacyJobRecord:
+    public_id: str
+    filename: str
+    status: str                           # raw legacy status, unmapped
+    created_at_raw: str | None = None     # exact source string, unrounded
+    group_name: str | None = None
+    settings_json_raw: str | None = None
+    unknown_fields_json: str | None = None
+    source_ref: str | None = None
+
+@dataclass(frozen=True)
+class LegacyRunRecord:
+    job_public_id: str
+    attempt: int
+    status: str
+    started_at_raw: str | None = None
+    ended_at_raw: str | None = None
+    model_source: str | None = None
+    error_summary: str | None = None
+
+@dataclass(frozen=True)
+class LegacyTranscriptCandidate:
+    job_public_id: str
+    origin: RevisionOrigin
+    has_timing: bool
+    text_body: str | None = None
+    segments: tuple[SegmentDraft, ...] = ()
+    language_code: str | None = None
+    duration_s: float | None = None
+    unknown_fields_json: str | None = None
+    source_ref: str | None = None         # which file this came from
+
+@dataclass(frozen=True)
+class LegacyDictionaryRecord:
+    scope_kind: Literal["global","group"]
+    group_name: str | None = None
+    entries: tuple[DictionaryEntryDraft, ...] = ()
+
+@dataclass(frozen=True)
+class LegacyArtifactRecord:
+    job_public_id: str
+    kind: ArtifactKind
+    root_id: str
+    relative_path: str                    # legacy path, kept immutable
+    media_type: str | None = None
+    size_bytes: int | None = None
+    sha256: str | None = None
+
+@dataclass(frozen=True)
+class LegacyIssue:
+    code: str                             # "duplicate_public_id","source_changed",
+                                          # "malformed_json","unmappable_path",...
+    severity: Literal["info","warning","conflict","error"]
+    message: str
+    source_ref: str | None = None
+    job_public_id: str | None = None
+    conflicting_values: dict[str, object] = field(default_factory=dict)
+    proposed_action: str | None = None    # always advisory; operator decides
+    blocking: bool = False                # blocks cutover (§16)
+
+@dataclass(frozen=True)
+class ImportReport:
+    schema_version: int                   # REPORT_SCHEMA_VERSION = 1
+    dry_run: bool
+    started_at_us: int
+    finished_at_us: int | None = None
+    counts: dict[str, int] = field(default_factory=dict)
+    # keys: seen, imported, skipped, conflict, error
+    sources: tuple[LegacySource, ...] = ()
+    issues: tuple[LegacyIssue, ...] = ()
+    records_status: Mapping[str, str] = field(default_factory=dict)   # ref -> status
+    unmappable_paths: tuple[str, ...] = ()
+
+@dataclass(frozen=True)
+class ImportCheckpoint:
+    import_id: str
+    cursor: str
+    status: Literal["pending","done","failed"]
+    updated_at_us: int
+    details_json: str | None = None
+```
+
+`inspect_legacy` returns an `ImportReport` with `dry_run=True` and performs no
+writes. `import_legacy` is idempotent on `(root_id, source_path, source_sha256)`
+and checkpoints after each record.
+
+## 6. Paging, errors, and preconditions
+
+```python
+T = TypeVar("T")
+
+@dataclass(frozen=True)
+class Page(Generic[T]):
+    items: tuple[T, ...]
+    next_cursor: str | None = None        # opaque, bound to the filter set
+    has_more: bool = False
+    total: int | None = None              # optional count; None when not computed
+
+@dataclass(frozen=True)
+class Cursor:
+    order: Literal["created_desc","created_asc","ordinal_asc"]
+    created_at_us: int | None = None
+    public_id: str | None = None
+    ordinal: int | None = None
+    filter_hash: str | None = None        # rejects a cursor reused on new filters
+
+class DomainError(Exception):
+    code: str
+    message: str
+
+class ValidationError(DomainError):       # -> 400
+    field: str | None = None
+
+class NotFound(DomainError):              # -> 404
+    entity_kind: str | None = None
+    entity_id: str | None = None
+
+class Conflict(DomainError):              # -> 409
+    current: str | None = None            # e.g. current_revision_id on staleness
+
+class StorageError(DomainError):          # -> 500, path/publication problems
+    root_id: str | None = None
+    relative_path: str | None = None
+
+class StorageUnavailable(DomainError):    # -> 503, retryable or operator action
+    retryable: bool = False               # busy/locked True; full/readonly/corrupt False
+
+# Precondition sentinel (§3.4): "omitted" must differ from "explicit None".
+UNSET: Final[object] = object()
+CurrentRevisionPrecondition = Union[str, None, object]   # str | None | UNSET
+```
+
+Existing HTTP error bodies keep their current shape
+(`{"detail": "..."}`); the typed errors above are the internal layer that
+produces them, plus `code`/`current` where the API already returns a structured
+conflict today (characterized in
+`tests/fixtures/sqlite_contracts/api/error-responses.json`).
+
+## 7. What each downstream task may import
+
+| Task | Imports from `records.py` |
+|---|---|
+| 02 | everything except import-only records |
+| 03 | `LegacySource`, `RootMappings`, `LegacyJobRecord`, `LegacyRunRecord`, `LegacyTranscriptCandidate`, `LegacyDictionaryRecord`, `LegacyArtifactRecord`, `LegacyIssue`, `ImportReport`, `ImportCheckpoint` |
+| 04 | `StagedArtifact`, `Artifact`, `CleanupReport`, `CleanupFailure`, `StorageError` |
+| 05 | `Job*`, `Run*`, `DeletionTicket`, `JobEventDraft`, `Page`, `Conflict` |
+| 06 | `RevisionDraft`, `TranscriptRevision`, `Segment*`, `Speaker*`, `CurrentRevisionPrecondition` |
+| 07 | `Artifact`, `StagedArtifact`, `ArtifactKind` |
+| 08 | `Group`, `DictionaryScope`, `DictionaryEntry*` |
+| 09 / 10 | only the types crossing the HTTP boundary; MCP maps, never reads the DB |
+
+Adding a field is a compatible change only if it is optional with a default; any
+required-field addition or type change bumps `SCHEMA_VERSION` and must update
+this file in the same commit.

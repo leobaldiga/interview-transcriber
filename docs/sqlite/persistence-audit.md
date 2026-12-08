@@ -40,25 +40,72 @@ uninspected deployment data. Paths below are repository-relative.
    changed sources after a checkpoint require a new report/reconciliation, not
    an implicit overwrite of imported rows.
 
+## Deletion and publication design (review findings 1 and 2)
+
+The audit above describes current behavior. The migration design for the two
+gaps it exposes is specified in `docs/sqlite/contracts.md`:
+
+- **Deletion (§4).** There is no cascading metadata deletion. The chosen protocol
+  is durable tombstones: a job becomes `deletion_state='cleanup_pending'`, its
+  artifact rows flip to `state='delete_pending'` while retaining
+  `root_id`/`relative_path`, and rows are removed only after every file is
+  confirmed gone. Recording (media) deletion is a separate operation guarded by
+  a reference count re-checked inside `BEGIN IMMEDIATE`, which is the
+  serialization boundary that prevents a reference/deletion race. Active jobs
+  require terminal worker confirmation before any output is unlinked.
+  Reconciliation is report-first: an unreferenced file is never authorization to
+  delete it. This replaces the earlier prose that promised a cascade over rows
+  the cleanup path still needed.
+- **Publication (§5).** Every revision/export generation is written to a unique
+  immutable path (no group name, no reuse across generations). Bytes are staged
+  and renamed outside any transaction; promotion of artifact rows and
+  `current_revision_id` is a single `BEGIN IMMEDIATE` commit. A DB failure
+  therefore leaves the previously selected revision pointing at its own
+  untouched files — the new bytes are orphans, never the target of old metadata.
+  `(root_id, relative_path)` uniqueness makes an accidental overwrite a
+  constraint error. Preview/download resolve through artifact metadata, and
+  legacy imports keep their original filenames as immutable artifact rows, so
+  those routes no longer depend on a mutable job filename.
+
+Ownership and concurrency invariants (review finding 3) are in §3, the typed
+record/service surface (finding 4) in §6 plus `docs/sqlite/records.md`.
+
 ## Current validation and limitations
 
 - Focused source inspection completed for app persistence/API code, worker IPC,
   compute/model stores, browser editor calls, MCP reads/search, and existing
   tests.
 - No production behavior was changed by task 01.
-- `python -m compileall -q tests/test_sqlite_contracts.py` passed.
-- All five synthetic fixture JSON files parsed successfully with Python 3.12.3.
-- Characterization tests executed on Linux, Python 3.14.7, pytest 9.2.0, with
-  FastAPI installed:
-  `python3 -m pytest tests/test_sqlite_contracts.py -v` → 3 passed, 0 failed
-  (0.16s), 2 pre-existing FastAPI `on_event` deprecation warnings.
-- Full existing suite executed on the same interpreter:
-  `python3 -m pytest tests/ -q` → 256 passed, 0 failed, 0 skipped, 0 errors
-  (4.00s). No pre-existing failures were present in this environment, so the
-  characterization tests introduced no regressions detectable here.
-- An earlier attempt on a host without pytest/FastAPI could not import `app`;
-  that limitation is superseded by the runs above and is retained only as a
-  note that the suite was executed on a different machine than that attempt.
+- Characterization tests executed on Linux, Python 3.14.7, pytest 9.2.0, FastAPI
+  0.165.2, from the repository virtualenv:
+  `.venv/bin/python -m pytest tests/test_sqlite_contracts.py -v` → **8 passed,
+  0 failed** (0.23s), 3 warnings.
+- Full existing suite, same interpreter and environment:
+  `.venv/bin/python -m pytest tests/ -q` → **261 passed, 0 failed, 0 skipped,
+  0 errors** (4.03s), 4 warnings.
+- Warnings are all pre-existing and unrelated to this change: `app.py:411` and
+  `fastapi/applications.py` `on_event` deprecations, a `starlette.testclient`
+  `httpx2` deprecation, and a `pydantic_settings` incomplete-field-definition
+  warning.
+- The 3 focused tests present before this revision grew to 8: two new route
+  tests (speaker rename, speaker merge) plus preview/download resolution, and
+  the previous helper-level speaker test was relabelled as a helper test rather
+  than an API test.
+- Drift detection was verified by mutation: changing `0.125001` to `0.125002` in
+  `tests/fixtures/sqlite_contracts/api/words-response.json` failed two tests;
+  the fixture was restored immediately and `git status` confirmed clean.
+- Test isolation verified: `app.BASE_DIR`, `app.OUTPUT_DIR`, `app.JOBS_INDEX_PATH`
+  and `app.UPLOAD_DIR` are redirected to a temporary root before the test
+  client's startup event runs, so no real jobs index is read or rewritten and no
+  repository `outputs/` pollution appears after a run.
+- **No new base-branch baseline was captured in this revision.** The comparison
+  point remains the earlier measurement on `feature/sqlite` (`c082af7`):
+  253 passed with the venv symlinked (252 passed, 1 skipped without it, the skip
+  being `tests/test_app_compute.py:344: no worker interpreter in sandbox`). This
+  revision did not re-run that checkout, so it is cited as prior evidence, not
+  as a fresh measurement.
 - This is a source audit, not a deployment/data audit. No live filesystem,
   real interview, backup, cross-platform runtime, lock-contention, disk-full,
-  or migration behavior was exercised.
+  migration, or crash-recovery behavior was exercised. The SQLite designs in
+  `contracts.md` are proposed, not implemented, and are not validated by any run
+  recorded here.

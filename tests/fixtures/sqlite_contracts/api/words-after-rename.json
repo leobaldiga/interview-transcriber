@@ -1,0 +1,12 @@
+{
+  "info": {
+    "language": "th",
+    "language_probability": 0.99,
+    "duration": 12.5
+  },
+  "speakers": ["Interviewer"],
+  "words": [
+    {"text": "สวัสดี", "start": 0.125001, "end": 0.625009, "speaker": "Interviewer"},
+    {"text": "ครับ", "start": 0.700001, "end": 1.100009, "speaker": "Interviewer"}
+  ]
+}
