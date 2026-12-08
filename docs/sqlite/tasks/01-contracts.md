@@ -1,6 +1,8 @@
 # SQLite task 01: persistence audit and contracts
 
-Status: task brief only; audit and design not yet implemented.
+Status: audit, contracts, fixtures and characterization tests delivered;
+characterization and full suite executed and passing. Remains draft pending
+contract review.
 Integration branch: feature/sqlite
 Task branch: task/sqlite-01-contracts
 PR base: feature/sqlite

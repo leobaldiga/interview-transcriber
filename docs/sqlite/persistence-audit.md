@@ -48,10 +48,17 @@ uninspected deployment data. Paths below are repository-relative.
 - No production behavior was changed by task 01.
 - `python -m compileall -q tests/test_sqlite_contracts.py` passed.
 - All five synthetic fixture JSON files parsed successfully with Python 3.12.3.
-- `pytest -q tests/test_sqlite_contracts.py` and
-  `python -m pytest -q tests/test_sqlite_contracts.py` could not run because
-  pytest is not installed; the environment also lacks FastAPI, so the app
-  characterization tests could not be imported/executed.
+- Characterization tests executed on Linux, Python 3.14.7, pytest 9.2.0, with
+  FastAPI installed:
+  `python3 -m pytest tests/test_sqlite_contracts.py -v` → 3 passed, 0 failed
+  (0.16s), 2 pre-existing FastAPI `on_event` deprecation warnings.
+- Full existing suite executed on the same interpreter:
+  `python3 -m pytest tests/ -q` → 256 passed, 0 failed, 0 skipped, 0 errors
+  (4.00s). No pre-existing failures were present in this environment, so the
+  characterization tests introduced no regressions detectable here.
+- An earlier attempt on a host without pytest/FastAPI could not import `app`;
+  that limitation is superseded by the runs above and is retained only as a
+  note that the suite was executed on a different machine than that attempt.
 - This is a source audit, not a deployment/data audit. No live filesystem,
   real interview, backup, cross-platform runtime, lock-contention, disk-full,
   or migration behavior was exercised.
