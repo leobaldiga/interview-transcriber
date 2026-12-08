@@ -179,13 +179,29 @@ def test_words_route_matches_api_fixture(client, storage):
 
 
 def test_manual_transcript_save_changes_txt_without_touching_words_or_srt(client, storage):
-    """ROUTE CHARACTERIZATION: POST /api/transcript/{id} rewrites TXT only."""
+    """ROUTE CHARACTERIZATION: POST /api/transcript/{id} rewrites TXT only.
+
+    This is the behavior `docs/sqlite/contracts.md` §10.1 must preserve: a
+    plaintext edit on a *timed* job changes what TXT serves and leaves the
+    structured/timed representation (words + SRT) fully retrievable. The
+    contract reaches that by keeping `current_revision_id` (plaintext authority)
+    and `timed_revision_id` (timed authority) distinct; this test pins the
+    observable API behavior that design has to match.
+    """
     job_dir = _seed_job(storage)
     words_path = job_dir / "synthetic_thai_words.json"
     srt_path = job_dir / "synthetic_thai.srt"
     txt_path = job_dir / "synthetic_thai.txt"
     words_before = words_path.read_bytes()
     srt_before = srt_path.read_bytes()
+
+    # Capture the timed payloads as served *before* the edit.
+    words_http_before = client.get(f"/api/words/{JOB_ID}")
+    srt_http_before = client.get(f"/api/preview/{JOB_ID}/srt")
+    srt_dl_before = client.get(f"/api/download/{JOB_ID}/srt")
+    assert words_http_before.status_code == 200
+    assert srt_http_before.status_code == 200
+    assert srt_dl_before.status_code == 200
 
     response = client.post(
         f"/api/transcript/{JOB_ID}", data={"content": "[Speaker 0]: human edited text"}
@@ -201,6 +217,21 @@ def test_manual_transcript_save_changes_txt_without_touching_words_or_srt(client
     preview = client.get(f"/api/preview/{JOB_ID}/txt")
     assert preview.status_code == 200
     assert preview.json()["content"] == "[Speaker 0]: human edited text"
+
+    # The finding-2 requirement: timed data stays available after a plaintext save.
+    words_http_after = client.get(f"/api/words/{JOB_ID}")
+    assert words_http_after.status_code == 200
+    assert words_http_after.json() == words_http_before.json()
+
+    srt_http_after = client.get(f"/api/preview/{JOB_ID}/srt")
+    assert srt_http_after.status_code == 200
+    assert srt_http_after.json() == srt_http_before.json()
+
+    srt_dl_after = client.get(f"/api/download/{JOB_ID}/srt")
+    assert srt_dl_after.status_code == 200
+    assert srt_dl_after.content == srt_dl_before.content
+    # Preserved timings are the structured source's, not an alignment of the edit.
+    assert "00:00:00,125 --> 00:00:01,100" in srt_dl_after.content.decode("utf-8")
 
 
 def test_speaker_rename_route_updates_structured_data_and_regenerates_exports(client, storage):

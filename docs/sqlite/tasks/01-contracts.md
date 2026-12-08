@@ -68,18 +68,33 @@ than here so this file cannot disagree with the commit that contains it.
 Additional discrepancies reconciled while revising: dictionary `scope_key`
 uniqueness replaced with `scope_kind`+`group_id` and two partial indexes (a
 single nullable composite key cannot make global rows unique in SQLite);
-`current_*` pointer FKs are `NO ACTION DEFERRABLE` rather than `SET NULL` (a
-composite `SET NULL` would try to null `public_id`); `artifacts.job_id` is
+`current_*` pointer FKs are `NO ACTION DEFERRABLE` rather than
+`SET NULL` (a composite `SET NULL` would try to null `public_id`); `artifacts.job_id` is
 constrained to equal its run's job; at most one open attempt per job is a partial
-unique index; text-only revisions keep `GET /api/words/{id}` at today's
-`404 "Word data not found"` instead of inventing an empty-words payload.
+unique index; a **genuinely TXT-only** job keeps `GET /api/words/{id}` at today's
+`404 "Word data not found"` instead of inventing an empty-words payload, while a
+timed job that receives a plaintext edit keeps serving its timed data (§10.1).
+
+### Second contract-review resolution (this revision)
+
+| Finding | Resolution | Where |
+|---|---|---|
+| 1 — success finalization was circular (select ⇒ run terminal; complete ⇒ promoted revision) | One atomic `Repository.finalize_success` performs: validate ownership and `row_version`, insert revision + segments + speakers, insert artifact rows from already-published files, mark the run terminal, select the revision, set job status/pointers/version, append the event — in one `BEGIN IMMEDIATE`. Preconditions are evaluated against the transaction's **final** state, and no step requires a pre-existing selection, so `building_outputs → complete` is legal on the first attempt. Documented: stale version, cancellation, tombstoned job, failed commit (nothing half-finalized; bytes stay unreferenced), repeated invocation. `RunResult` no longer admits `complete`; `finalize_success` is the only path, `finish_run` is non-success only, `commit_revision` is edits/reselection on a terminal run. | `contracts.md` §3.4, §3.5, §9.1, §17 W1; `records.md` `FinalizeSuccess`/`FinalizeOutcome`/`RunResult` |
+| 2 — plaintext edits were justified by TXT-only 404s | Two situations are separated: (a) a genuinely TXT-only job (`timed_revision_id IS NULL`) keeps today's words/SRT 404s; (b) a **timed** job receiving a plaintext edit keeps words/JSON/SRT fully served from the unchanged `timed_revision_id`, because `current_revision_id` (plaintext authority) and `timed_revision_id` (timed authority) are separate pointers. Preserved timings are identified as the structured source's, explicitly **not** an alignment of the edited text; changing that policy is unapproved and blocked on Q2. The route characterization test now retrieves words and SRT after a manual save and asserts they are byte-identical to before. | `contracts.md` §3.6, §5.5, §10.1, §17 W3; `tests/test_sqlite_contracts.py` |
+| 3 — `cancel_requested` had no `interrupted` path; startup recovery contradicted the matrix | Startup recovery is specified per durable process fact (worker pid alive/dead/unknowable, cancelling or not) with an explicit transition row for each; queued cancellation with no launched worker is distinguished from active cancellation; `cancel_requested → interrupted` added; `worker_stopped_at_us` is defined as affirmative proof that no process can still write, obtained by reap→wait→probe, and is the gate evaluated *inside* the deletion transaction. When liveness cannot be proven, the run becomes `interrupted`, deletion returns `409 worker_unconfirmed`, and an auditable `operator_confirmation` row is required to clear it. | `contracts.md` §2.1 (`runs`, `operator_confirmation`), §4.2–4.3, §9.1, §9.3–9.5, §17 W4/W5 |
+| 4 — filesystem preparation and DB commitment did not compose | Two layers, one owner per layer: `ArtifactService.prepare` writes bytes and commits nothing, returning `PreparedArtifact` (id allocated before writing, no `generation` in the path); exactly one `Repository` unit of work (`finalize_success` or `commit_revision`) inserts rows + pointers + run/job state. `ArtifactService.publish` is removed because it could not express whether it committed. Artifact id allocation, generation assignment, and path fixing are each placed explicitly; nested commits are prohibited; no-clobber rename is the overwrite protection, with `UQ(root_id,relative_path)` demoted to an after-the-fact check. | `contracts.md` §5.1–5.2, §6; `records.md` `PreparedArtifact`, `ArtifactRole` |
+| 5 — promotion silently authorized deleting superseded exports while retention was undecided | Promotion authorizes nothing: it inserts published rows and moves pointers, never sets `delete_pending` and never unlinks. Superseded and older-generation artifacts are **retained** by default while Q9 is open; cleanup requires an explicit recorded authorization. Artifact resolution is one query with a total order (`generation DESC, created_at_us DESC, id DESC`), so historical replay is deterministic; missing/deleted exports are regenerated from immutable revision data via `ensure_exports`, conditional on the pointer not having moved; genuinely unreferenced leftovers stay report-only. | `contracts.md` §5.4–5.5, §15 Q9, §17 W6/W7 |
+
+Design walkthroughs for the seven scenarios are in `contracts.md` §17 and are
+design checks only — no process was killed, no disk filled, no SQLite database
+created, and no fault was injected.
 
 ### Tests run
 
 ```
 cd /opt/data/repos/interview-transcriber
-.venv/bin/python -m pytest tests/test_sqlite_contracts.py -v   # 8 passed, 3 warnings, 0.23s
-.venv/bin/python -m pytest tests/ -q                          # 261 passed, 4 warnings, 4.03s
+.venv/bin/python -m pytest tests/test_sqlite_contracts.py -v   # 8 passed, 3 warnings, 0.24s
+.venv/bin/python -m pytest tests/ -q                          # 261 passed, 0 skipped, 4 warnings, 4.02s
 ```
 
 Python 3.14.7, pytest 9.2.0, FastAPI 0.165.2, Linux. Warnings are pre-existing
@@ -94,18 +109,24 @@ or deployment regression-freedom.
 ### Still requires operator/product decisions
 
 Q1 conflicting legacy transcript authority; Q2 text-only vs. structured editor
-after cutover; Q3 size/retention limits; Q4 deployment storage roots; Q5
-queued-job restart policy; Q6 same-name upload and index/per-job conflict
-resolution; Q7 no tested backup/restore procedure (blocks cutover); Q8 WAL/NFS
-validation; Q9 superseded artifact retention count; Q10 recording-deletion UI
-surface. See `contracts.md` §15.
+after cutover (blocks any change to §10.1's preserved-timed-data policy, not the
+migration); Q3 size/retention limits; Q4 deployment storage roots; Q5 queued-job
+restart policy; Q6 same-name upload and index/per-job conflict resolution; Q7 no
+tested backup/restore procedure (blocks cutover); Q8 WAL/NFS validation; Q9
+superseded-artifact retention and who authorizes cleanup (blocks task 11's
+retention job); Q10 recording-deletion UI surface; Q11 who may assert
+`worker_stopped` when liveness cannot be proven (blocks §9.5's clearing path).
+See `contracts.md` §15.
 
 ### Downstream
 
-Unblocked once this revision is reviewed: 02 (schema/repository), 03 (importer —
-needs 02), 04 (media roots/files), 05 (jobs/queue), 06 (transcript revisions), 08
-(groups/dictionaries). Blocked on their upstream tasks as usual: 07 (needs 05,
-06), 09 (needs 05–08), 10 (needs 09), 11 (operations), 12 (cutover — also blocked
-on Q1/Q6/Q7 and explicit operator approval). Keep the PR draft until renewed
-contract review. Do not mark the audit complete merely because this task brief
-exists.
+Unblocked once this revision is reviewed: 02 (schema/repository — now also owns
+`finalize_success`, `commit_revision`, `resolve_artifact`, `mark_worker_stopped`),
+03 (importer — needs 02), 04 (media roots/files — `prepare` only, never commits),
+05 (jobs/queue — now also cancellation reaping and startup recovery), 06
+(transcript revisions), 08 (groups/dictionaries). Blocked on their upstream tasks
+as usual: 07 (needs 04+06), 09 (needs 05–08), 10 (needs 09), 11 (operations —
+also needs Q9/Q11 for retention and unconfirmed-worker procedures), 12 (cutover —
+also blocked on Q1/Q6/Q7 and explicit operator approval). Keep the PR draft until
+renewed contract review. Do not mark the audit complete merely because this task
+brief exists.

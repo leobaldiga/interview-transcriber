@@ -100,13 +100,16 @@ class RunDraft:
     requested_compute_json: str | None = None
 
 @dataclass(frozen=True)
-class RunResult:                          # written by finish_run
-    status: Literal["complete","failed","interrupted","canceled"]
+class RunResult:                          # written by finish_run — NON-SUCCESS ONLY
+    status: Literal["failed","interrupted","canceled"]
     ended_at_us: int
     observed_compute_json: str | None = None
     error_code: str | None = None
     error_summary: str | None = None
-    # complete also requires the caller to have promoted a revision (§5 P3)
+    # "complete" is deliberately not a member: a run reaches complete only via
+    # Repository.finalize_success (contracts.md §3.5), which also creates and
+    # selects the revision in the same transaction. Allowing RunResult to say
+    # "complete" would restore the circular prerequisite that finding 1 removed.
 
 @dataclass(frozen=True)
 class Run:
@@ -117,6 +120,9 @@ class Run:
     started_at_us: int | None = None
     ended_at_us: int | None = None        # NULL == open attempt (ux_runs_one_open)
     stage: str | None = None
+    worker_pid: int | None = None         # recorded at claim, for reaping (§9.4)
+    worker_stopped_at_us: int | None = None   # proof no process can still write
+    cancel_requested_at_us: int | None = None
     requested_settings_json: str | None = None
     settings_schema_version: int | None = None
     model_source: str | None = None
@@ -231,16 +237,41 @@ without timing on a segment, is a `ValidationError` (§3.1).
 ArtifactKind = Literal["audio_conversion","transcript_txt","subtitle_srt",
                        "transcript_json","other"]
 ArtifactState = Literal["staged","published","delete_pending","deleted","missing"]
+ArtifactRole = Literal["current_text","timed","run_audio"]   # §5.5 resolution roles
 
 @dataclass(frozen=True)
-class StagedArtifact:                     # P1/P2 result, outside any transaction
+class PreparedArtifact:                   # P1/P2 result — bytes on disk, NO row
+    id: str                               # artifact_id allocated before writing
     kind: ArtifactKind
     root_id: str
-    relative_path: str                    # unique, immutable final path
+    relative_path: str                    # unique, immutable, no generation in path
     size_bytes: int
     sha256: str
     media_type: str | None = None
-    staging_path: str | None = None       # pre-rename location, for reporting only
+    staging_path: str | None = None       # pre-rename location, reporting only
+    # `generation` is deliberately absent: it is assigned inside the commit (§3.5)
+
+@dataclass(frozen=True)
+class FinalizeSuccess:                    # input to Repository.finalize_success (§3.5)
+    run_id: str
+    revision: RevisionDraft               # origin="machine", has_timing per result
+    prepared_artifacts: tuple[PreparedArtifact, ...]
+    ended_at_us: int
+    observed_compute_json: str | None = None
+    expected_version: int = 0             # jobs.row_version precondition
+
+@dataclass(frozen=True)
+class FinalizeOutcome:
+    job: Job
+    run: Run
+    revision: TranscriptRevision
+    artifacts: tuple[Artifact, ...]
+
+@dataclass(frozen=True)
+class RevisionOutcome:                    # commit_revision / *Service edit results
+    revision: TranscriptRevision
+    job: Job
+    artifacts: tuple[Artifact, ...] = ()
 
 @dataclass(frozen=True)
 class Artifact:
@@ -479,12 +510,12 @@ conflict today (characterized in
 
 | Task | Imports from `records.py` |
 |---|---|
-| 02 | everything except import-only records |
-| 03 | `LegacySource`, `RootMappings`, `LegacyJobRecord`, `LegacyRunRecord`, `LegacyTranscriptCandidate`, `LegacyDictionaryRecord`, `LegacyArtifactRecord`, `LegacyIssue`, `ImportReport`, `ImportCheckpoint` |
-| 04 | `StagedArtifact`, `Artifact`, `CleanupReport`, `CleanupFailure`, `StorageError` |
+| 02 | everything except import-only records (`FinalizeSuccess`, `FinalizeOutcome`, `RevisionOutcome`, `PreparedArtifact` included) |
+| 03 | `LegacySource`, `RootMappings`, `LegacyJobRecord`, `LegacyRunRecord`, `LegacyTranscriptCandidate`, `LegacyDictionaryRecord`, `LegacyArtifactRecord`, `LegacyIssue`, `ImportReport`, `ImportCheckpoint`, plus `FinalizeSuccess`/`RunResult` for its worker adapter |
+| 04 | `PreparedArtifact`, `Artifact`, `ArtifactKind`, `CleanupReport`, `CleanupFailure`, `StorageError` |
 | 05 | `Job*`, `Run*`, `DeletionTicket`, `JobEventDraft`, `Page`, `Conflict` |
-| 06 | `RevisionDraft`, `TranscriptRevision`, `Segment*`, `Speaker*`, `CurrentRevisionPrecondition` |
-| 07 | `Artifact`, `StagedArtifact`, `ArtifactKind` |
+| 06 | `RevisionDraft`, `TranscriptRevision`, `Segment*`, `Speaker*`, `CurrentRevisionPrecondition`, `RevisionOutcome`, `PreparedArtifact` |
+| 07 | `Artifact`, `PreparedArtifact`, `ArtifactKind`, `ArtifactRole`, `RevisionOutcome` |
 | 08 | `Group`, `DictionaryScope`, `DictionaryEntry*` |
 | 09 / 10 | only the types crossing the HTTP boundary; MCP maps, never reads the DB |
 

@@ -70,6 +70,62 @@ gaps it exposes is specified in `docs/sqlite/contracts.md`:
 Ownership and concurrency invariants (review finding 3) are in §3, the typed
 record/service surface (finding 4) in §6 plus `docs/sqlite/records.md`.
 
+## Second contract-review revisions (findings 1–5)
+
+The design changed, not just its wording; the sections below replace earlier
+statements that contradicted each other.
+
+- **Success finalization (§3.5).** The old trio of prerequisites was circular
+  (selecting a revision required its run to be terminal, terminalizing a run
+  required a promoted revision, and completing the job required both). Resolution:
+  `Repository.finalize_success` validates ownership and `row_version`, inserts the
+  revision/segments/speakers/artifact rows, marks the run terminal, selects the
+  revision, updates job status and pointers, and appends the event in **one**
+  `BEGIN IMMEDIATE`; every precondition is evaluated against that transaction's
+  final state, and no step requires a pre-existing selection. Artifact bytes are
+  already on disk at unique immutable paths (§5.1–5.2), so a failed commit leaves
+  the job in `building_outputs` with no rows and only unreferenced orphan files —
+  never a half-finalized success. `RunResult` no longer admits `complete`; it is
+  the non-success type for `finish_run`, which is now explicitly *not* the success
+  path. Editing or reselecting on a terminal run is `commit_revision` (§3.4).
+- **Plaintext vs timed authority (§3.6, §10.1).** `jobs.current_revision_id` is the
+  plaintext authority for TXT; `jobs.timed_revision_id` is the authority for
+  words/JSON/SRT/MCP timings. A genuinely TXT-only job has no timed revision and
+  keeps today's words/SRT 404s. A **timed** job receiving a plaintext edit keeps
+  `timed_revision_id` unchanged, so words/SRT remain available exactly as today;
+  the preserved timings belong to the structured source and are explicitly not an
+  alignment of the edited text. Changing that is an unapproved API change blocked
+  on Q2. The route characterization test now asserts this behavior directly.
+- **Cancellation recovery and worker confirmation (§4.3, §9.1, §9.3–9.5).**
+  `cancel_requested` can now end in `canceled`, `failed`, or `interrupted`
+  depending on durable process facts, with startup recovery specified per case
+  (queued/no worker, worker dead, worker alive, dead-mid-cancel, liveness
+  unknowable). `runs.worker_stopped_at_us` is affirmative proof that no process can
+  still write, obtained by reap→wait→probe, and it is the gate evaluated inside the
+  deletion transaction; a status label alone authorizes nothing. Unprovable
+  liveness yields `interrupted`, `409 worker_unconfirmed` on deletion, and an
+  auditable `operator_confirmation` row (Q11) to clear the block.
+- **Composable filesystem/DB layers (§5.1–5.2, §6).** `ArtifactService.prepare`
+  writes bytes and commits nothing, returning `PreparedArtifact` with the
+  `artifact_id` already fixed (and no `generation` in the path); exactly one
+  `Repository` unit of work commits rows, pointers and run/job state.
+  `ArtifactService.publish` was removed because it could not express whether it
+  committed, which is how independently committing layers appear. Overwrite
+  protection is the no-clobber staging→final move; `UQ(root_id,relative_path)` is
+  only an after-the-fact check.
+- **Supersession vs deletion authorization (§5.4–5.5, Q9).** Promotion no longer
+  marks superseded artifacts `delete_pending`; it authorizes nothing. Superseded
+  exports are retained while Q9 is unresolved, resolution is deterministic
+  (`generation DESC, created_at_us DESC, id DESC`), and a selected historical
+  revision with missing exports is regenerated from immutable revision data via
+  `ensure_exports`, conditional on the pointer not moving. Genuinely unreferenced
+  leftovers stay report-only.
+
+Seven design walkthroughs (first success, stale edit, plaintext save + timed
+retrieval, queued-cancel crash, active-cancel crash, partial publication/failed
+commit, historical reselection with regeneration) are in `contracts.md` §17. They
+are design checks against the written contract, not fault-injection results.
+
 ## Current validation and limitations
 
 - Focused source inspection completed for app persistence/API code, worker IPC,
@@ -79,14 +135,18 @@ record/service surface (finding 4) in §6 plus `docs/sqlite/records.md`.
 - Characterization tests executed on Linux, Python 3.14.7, pytest 9.2.0, FastAPI
   0.165.2, from the repository virtualenv:
   `.venv/bin/python -m pytest tests/test_sqlite_contracts.py -v` → **8 passed,
-  0 failed** (0.23s), 3 warnings.
+  0 failed, 0 skipped** (0.24s), 3 warnings.
 - Full existing suite, same interpreter and environment:
   `.venv/bin/python -m pytest tests/ -q` → **261 passed, 0 failed, 0 skipped,
-  0 errors** (4.03s), 4 warnings.
+  0 errors** (4.02s), 4 warnings.
 - Warnings are all pre-existing and unrelated to this change: `app.py:411` and
   `fastapi/applications.py` `on_event` deprecations, a `starlette.testclient`
   `httpx2` deprecation, and a `pydantic_settings` incomplete-field-definition
   warning.
+- Manual-save characterization now asserts the finding-2 behavior directly:
+  words, SRT preview and SRT download are retrieved **after** a plaintext edit and
+  compared to their pre-edit responses (identical, including `0.125001`-precision
+  timings), while TXT serves the edited text.
 - The 3 focused tests present before this revision grew to 8: two new route
   tests (speaker rename, speaker merge) plus preview/download resolution, and
   the previous helper-level speaker test was relabelled as a helper test rather

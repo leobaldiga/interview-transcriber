@@ -1,15 +1,39 @@
 # SQLite persistence contracts
 
-Status: **revised after contract review; proposed for implementation.** This is
-the task-01 design authority for downstream work. Nothing in this document is
-implemented: no repository, no schema, no migration, no rewritten route exists
-at this head. Where a rule below would change user-visible product policy, it is
-marked **OPEN DECISION** instead of being silently chosen.
+Status: **revised again after the second contract review; proposed for
+implementation.** This is the task-01 design authority for downstream work.
+Nothing in this document is implemented: no repository, no schema, no migration,
+no rewritten route exists at this head. Where a rule below would change
+user-visible product policy, it is marked **OPEN DECISION** instead of being
+silently chosen.
 
-Sections 4 (deletion), 5 (publication) and 3 (ownership/concurrency) were added
-or substantially rewritten in this revision to close review findings 1–3.
-Section 6 and `docs/sqlite/records.md` close finding 4. Section 13 and
-`tests/test_sqlite_contracts.py` close finding 5.
+First review (findings 1–5) delivered durable deletion tombstones, immutable
+artifact destinations, composite ownership constraints, typed records, and route
+characterization. The second review found five *internal inconsistencies* between
+those pieces, all fixed in this revision:
+
+- **2R1 — success-finalization circularity.** "Selecting a revision needs a
+  terminal run" + "completing a run needs a promoted revision" + "completing the
+  job needs a selected revision" left a first successful run with no legal path.
+  Resolved by one atomic `finalize_success` operation (§3.5) whose prerequisites
+  are validated against its own final state, not against an intermediate one.
+- **2R2 — manual-edit compatibility.** §10 previously implied a plaintext save
+  turns a timed job into a text-only job (and therefore removed words/SRT). Actual
+  behavior keeps both. Resolved with a separate `jobs.timed_revision_id`
+  (§3.6, §10.1) that keeps the structured revision resolvable; the changed behavior
+  is no longer represented as approved.
+- **2R3 — cancellation crash recovery.** `cancel_requested` had no recovery path
+  and no relationship to "safe to clean up". Resolved with durable worker
+  confirmation (`runs.worker_stopped_at_us`) and §9.3–§9.5.
+- **2R4 — filesystem preparation vs DB commit.** `ArtifactService.publish` and
+  `Repository.add_transcript_revision` each looked transaction-owning. Split into
+  `prepare` (no DB) + one unit-of-work commit (§5.2, §6).
+- **2R5 — supersession vs deletion authorization.** Promotion used to mark
+  superseded artifacts `delete_pending`, which silently authorized destroying
+  retained history while Q9 was undecided. Promotion now authorizes nothing;
+  cleanup needs an explicit policy (§5.4).
+
+§17 walks seven scenarios end-to-end against this text.
 
 ## 1. Authority and compatibility decisions
 
@@ -21,12 +45,14 @@ Section 6 and `docs/sqlite/records.md` close finding 4. Section 13 and
   jobs/runs; do not deduplicate or delete it automatically.
 - Jobs retain one assigned group and one recording. A job may have multiple
   attempts/runs. The latest accepted run is not automatically successful; the
-  job's `current_run_id` and `current_revision_id` are explicit, independent
-  pointers (§3).
+  job's `current_run_id`, `current_revision_id` (plaintext authority) and
+  `timed_revision_id` (structured authority) are explicit, independent pointers
+  (§3.3, §3.6).
 - Machine transcript revisions are immutable. Structured editor changes make
   child revisions. Text-only edits remain text-only and unaligned; they are not
-  merged with word JSON by guesswork. Generated TXT/SRT are artifacts of an
-  explicitly selected revision.
+  merged with word JSON by guesswork, but a plaintext edit on a previously timed
+  job does **not** remove access to that job's timed data (§10.1). Generated
+  TXT/SRT are artifacts of an explicitly selected revision.
 - MCP remains a thin API client; it must not read the DB or files directly.
   Existing routes and MCP result fields/status mapping remain compatible unless
   a separately reviewed API change is approved.
@@ -55,15 +81,16 @@ Notation: `FK` = foreign key; `DEF` = `DEFERRABLE INITIALLY DEFERRED`;
 | `groups` | `id TEXT PRIMARY KEY`, `name TEXT NOT NULL UNIQUE`, `created_at_us`, `updated_at_us`. Names are presentation values, never path components. Preserve the default display name `Ungrouped`. |
 | `storage_roots` | `id TEXT PK`, `kind TEXT NOT NULL CHK(kind IN ('media','artifact','work','legacy'))`, `label TEXT NOT NULL`, `enabled INTEGER NOT NULL DEFAULT 1`. Absolute machine paths are configuration, not persisted references. |
 | `recordings` | `id TEXT PK`, `original_filename TEXT NOT NULL`, `root_id TEXT NOT NULL FK storage_roots(id) ON DELETE RESTRICT`, `relative_path TEXT NOT NULL`, `media_type`, `size_bytes`, `sha256`, `created_at_us`, `state TEXT NOT NULL DEFAULT 'active' CHK(state IN ('active','delete_pending'))`, `UQ(root_id,relative_path)`. POSIX relative paths only; no traversal. |
-| `jobs` | `public_id TEXT PK`, `recording_id TEXT NULL FK recordings(id) ON DELETE RESTRICT`, `group_id TEXT NULL FK groups(id) ON DELETE RESTRICT`, `status TEXT NOT NULL CHK(status IN ('queued','transcribing','diarizing','merging','building_outputs','complete','failed','interrupted','canceled','cancel_requested'))`, `filename`, `language_code`, `language_probability`, `num_speakers`, `created_at_us NOT NULL`, `completed_at_us`, `error_code`, `error_summary`, `settings_json TEXT NOT NULL`, `settings_schema_version INTEGER NOT NULL`, `row_version INTEGER NOT NULL DEFAULT 0`, `deletion_state TEXT NULL CHK(deletion_state IS NULL OR deletion_state='cleanup_pending')`, `current_run_id TEXT NULL`, `current_revision_id TEXT NULL`. `FK (current_run_id, public_id) -> runs(id, job_id) DEF`; `FK (current_revision_id, public_id) -> transcript_revisions(id, job_id) DEF`. Indexes `(created_at_us,public_id)` and `(group_id,created_at_us,public_id)`. |
-| `runs` | `id TEXT PK`, `job_id TEXT NOT NULL FK jobs(public_id) ON DELETE RESTRICT`, `attempt INTEGER NOT NULL CHK(attempt>0)`, `status TEXT NOT NULL`, `stage TEXT`, `requested_settings_json`, `settings_schema_version`, `model_snapshot_json`, `model_source`, `model_revision`, `requested_compute_json`, `observed_compute_json`, `started_at_us`, `ended_at_us`, `error_code`, `error_summary`. `UQ(job_id,attempt)`, `UQ(id,job_id)`. A failed run is retained. Partial unique index `ux_runs_one_open ON runs(job_id) WHERE ended_at_us IS NULL` — at most one open attempt per job. Index `(job_id,started_at_us)`. |
+| `jobs` | `public_id TEXT PK`, `recording_id TEXT NULL FK recordings(id) ON DELETE RESTRICT`, `group_id TEXT NULL FK groups(id) ON DELETE RESTRICT`, `status TEXT NOT NULL CHK(status IN ('queued','transcribing','diarizing','merging','building_outputs','complete','failed','interrupted','canceled','cancel_requested'))`, `filename`, `language_code`, `language_probability`, `num_speakers`, `created_at_us NOT NULL`, `completed_at_us`, `error_code`, `error_summary`, `settings_json TEXT NOT NULL`, `settings_schema_version INTEGER NOT NULL`, `row_version INTEGER NOT NULL DEFAULT 0`, `deletion_state TEXT NULL CHK(deletion_state IS NULL OR deletion_state='cleanup_pending')`, `current_run_id TEXT NULL`, `current_revision_id TEXT NULL`, `timed_revision_id TEXT NULL`. `FK (current_run_id, public_id) -> runs(id, job_id) DEF`; `FK (current_revision_id, public_id) -> transcript_revisions(id, job_id) DEF`; `FK (timed_revision_id, public_id) -> transcript_revisions(id, job_id) DEF`. No SQL constraint ties `timed_revision_id` to `current_revision_id`: when the current revision is text-only they legitimately differ (§3.6). Indexes `(created_at_us,public_id)` and `(group_id,created_at_us,public_id)`. |
+| `runs` | `id TEXT PK`, `job_id TEXT NOT NULL FK jobs(public_id) ON DELETE RESTRICT`, `attempt INTEGER NOT NULL CHK(attempt>0)`, `status TEXT NOT NULL CHK(status IN ('queued','transcribing','diarizing','merging','building_outputs','complete','failed','interrupted','canceled','cancel_requested'))`, `stage TEXT`, `worker_pid INTEGER NULL`, `worker_stopped_at_us INTEGER NULL`, `cancel_requested_at_us INTEGER NULL`, `requested_settings_json`, `settings_schema_version`, `model_snapshot_json`, `model_source`, `model_revision`, `requested_compute_json`, `observed_compute_json`, `started_at_us`, `ended_at_us`, `error_code`, `error_summary`. `UQ(job_id,attempt)`, `UQ(id,job_id)`. A failed run is retained. Partial unique index `ux_runs_one_open ON runs(job_id) WHERE ended_at_us IS NULL` — at most one open attempt per job. `worker_stopped_at_us` is the durable *no process can still write* confirmation (§9.4); `ended_at_us` is the durable *attempt finished* mark. They are deliberately different facts and neither implies the other. Index `(job_id,started_at_us)`. |
 | `transcript_revisions` | `id TEXT PK`, `job_id TEXT NOT NULL FK jobs(public_id) ON DELETE RESTRICT`, `run_id TEXT NOT NULL`, `parent_revision_id TEXT NULL`, `origin TEXT NOT NULL CHK(origin IN ('machine','structured_edit','text_only_manual','text_only_import','legacy_unknown'))`, `created_at_us NOT NULL`, `language_code`, `duration_s`, `has_timing INTEGER NOT NULL CHK(has_timing IN (0,1))`, `text_body TEXT NULL`, `source_provenance_json`, `unknown_fields_json`, `num_speakers`. `UQ(id,job_id)`, `UQ(id,run_id)`, `FK (run_id,job_id) -> runs(id,job_id) DEF`, `FK (parent_revision_id,job_id) -> transcript_revisions(id,job_id) DEF`, `CHK(has_timing=1 OR text_body IS NOT NULL)` (text-only carries exact text), `CHK(has_timing=0 OR text_body IS NULL)` (timed revisions derive text from segments). |
 | `segments` | `revision_id TEXT NOT NULL FK transcript_revisions(id) ON DELETE RESTRICT`, `ordinal INTEGER NOT NULL CHK(ordinal>=0)`, `start_s REAL NULL`, `end_s REAL NULL`, `speaker_id TEXT NULL`, `text TEXT NOT NULL`, `word_data_json TEXT NULL`, `PK(revision_id,ordinal)`, `CHK((start_s IS NULL AND end_s IS NULL) OR (start_s IS NOT NULL AND end_s IS NOT NULL AND end_s>=start_s))`, `FK (revision_id,speaker_id) -> speakers(revision_id,id) DEF`. Index `(revision_id,start_s,ordinal)`. Retain legacy word timing/probability in `word_data_json`; no row-per-word unless measured queries justify it. |
 | `speakers` | `id TEXT PK`, `revision_id TEXT NOT NULL FK transcript_revisions(id) ON DELETE RESTRICT`, `ordinal INTEGER NOT NULL CHK(ordinal>=0)`, `label TEXT NOT NULL`, `UQ(revision_id,label)`, `UQ(revision_id,ordinal)`, `UQ(revision_id,id)`. Speaker identity is revision-local. |
-| `artifacts` | `id TEXT PK`, `job_id TEXT NOT NULL`, `run_id TEXT NOT NULL`, `revision_id TEXT NULL`, `kind TEXT NOT NULL CHK(kind IN ('audio_conversion','transcript_txt','subtitle_srt','transcript_json','other'))`, `root_id TEXT NOT NULL FK storage_roots(id) ON DELETE RESTRICT`, `relative_path TEXT NOT NULL`, `media_type`, `size_bytes`, `sha256`, `generation INTEGER NOT NULL CHK(generation>0)`, `state TEXT NOT NULL CHK(state IN ('staged','published','delete_pending','deleted','missing'))`, `created_at_us NOT NULL`, `published_at_us`, `deleted_at_us`. `UQ(root_id,relative_path)`, `UQ(job_id,revision_id,kind,generation)`, `FK (run_id,job_id) -> runs(id,job_id) DEF`, `FK (revision_id,run_id) -> transcript_revisions(id,run_id) DEF`, `CHK(revision_id IS NOT NULL OR kind='audio_conversion')`. Indexes `(job_id,kind,generation)` and `(revision_id,kind)`. |
+| `artifacts` | `id TEXT PK`, `job_id TEXT NOT NULL`, `run_id TEXT NOT NULL`, `revision_id TEXT NULL`, `kind TEXT NOT NULL CHK(kind IN ('audio_conversion','transcript_txt','subtitle_srt','transcript_json','other'))`, `root_id TEXT NOT NULL FK storage_roots(id) ON DELETE RESTRICT`, `relative_path TEXT NOT NULL`, `media_type`, `size_bytes`, `sha256`, `generation INTEGER NOT NULL CHK(generation>0)`, `state TEXT NOT NULL CHK(state IN ('staged','published','delete_pending','deleted','missing'))`, `created_at_us NOT NULL`, `published_at_us`, `deleted_at_us`. `UQ(root_id,relative_path)`, `UQ(job_id,revision_id,kind,generation)`, `FK (run_id,job_id) -> runs(id, job_id) DEF`, `FK (revision_id,run_id) -> transcript_revisions(id,run_id) DEF`, `CHK(revision_id IS NOT NULL OR kind='audio_conversion')`. Indexes `(job_id,kind,generation)`, `(revision_id,kind,generation DESC)` and `(revision_id,kind)`. **`generation` is metadata ordering only and never appears in a path** (§5.1): it is assigned inside the commit transaction, while the path is fixed earlier from the pre-allocated `id`, so no ordering value has to be known before bytes are written. |
 | `dictionary_entries` | `id TEXT PK`, `scope_kind TEXT NOT NULL CHK(scope_kind IN ('global','group'))`, `group_id TEXT NULL FK groups(id) ON DELETE RESTRICT`, `source_key TEXT NOT NULL`, `replacement TEXT NOT NULL`, `ordinal INTEGER NOT NULL`, `created_at_us`, `updated_at_us`, `CHK((scope_kind='global')=(group_id IS NULL))`. Uniqueness is defined by two partial indexes (§11) — not by a nullable composite key. |
 | `job_events` | `id INTEGER PK AUTOINCREMENT`, `job_id TEXT NOT NULL FK jobs(public_id) ON DELETE CASCADE`, `run_id TEXT NULL`, `at_us`, `kind`, `stage`, `message`, `details_json`. Index `(job_id,at_us,id)`. Persist transitions/errors, not each poll or worker log line. Retention is configurable and bounded. |
 | `deletion_log` | `id INTEGER PK AUTOINCREMENT`, `entity_kind TEXT NOT NULL CHK(entity_kind IN ('job','recording','group'))`, `entity_id TEXT NOT NULL`, `request_at_us NOT NULL`, `completed_at_us`, `state TEXT NOT NULL CHK(state IN ('pending','complete','abandoned'))`, `detail_json`. **No foreign key, deliberately**: the log must outlive the row it describes. Audit/completion evidence for §4. |
+| `operator_confirmation` | `id INTEGER PK AUTOINCREMENT`, `run_id TEXT NOT NULL FK runs(id) ON DELETE CASCADE`, `kind TEXT NOT NULL CHK(kind IN ('worker_stopped'))`, `actor TEXT NOT NULL`, `asserted_at_us INTEGER NOT NULL`, `note TEXT`. Exists only for the case in §9.5 where liveness cannot be proven: it is the auditable assertion that lets `worker_stopped_at_us` be set by an authorized path. Who may write it is **Q11**. |
 | `legacy_imports` | `id TEXT PK`, `source_root_id TEXT NOT NULL FK storage_roots(id) ON DELETE RESTRICT`, `source_path TEXT NOT NULL`, `source_sha256 TEXT NOT NULL`, `source_kind`, `state`, `first_seen_at_us`, `last_seen_at_us`, `entity_refs_json`, `report_json`, `UQ(source_root_id,source_path,source_sha256)`. |
 | `import_checkpoints` | `import_id TEXT NOT NULL FK legacy_imports(id) ON DELETE CASCADE`, `cursor TEXT NOT NULL`, `status`, `updated_at_us`, `details_json`, `PK(import_id,cursor)`. Checkpoints are import-scoped with no durable path/state, so cascade is safe. |
 
@@ -81,7 +108,7 @@ Notation: `FK` = foreign key; `DEF` = `DEFERRABLE INITIALLY DEFERRED`;
 | `groups` | `jobs`, `dictionary_entries` | RESTRICT | Group removal is refused while referenced. |
 | `storage_roots` | `recordings`, `artifacts` | RESTRICT | Root removal requires re-homing or deletion first. |
 | `legacy_imports` | `import_checkpoints` | CASCADE | Import-scoped bookkeeping. |
-| `runs`/`transcript_revisions` (current pointers) | `jobs.current_*` | **NO ACTION, DEFERRABLE** | Deliberately *not* `SET NULL`: `SET NULL` on a composite FK would try to null `public_id` too. Pointers are cleared explicitly in the deletion transaction (§4.3), and deferral makes insert ordering legal. |
+| `runs`/`transcript_revisions` (current and timed pointers) | `jobs.current_run_id`, `jobs.current_revision_id`, `jobs.timed_revision_id` | **NO ACTION, DEFERRABLE** | Deliberately *not* `SET NULL`: `SET NULL` on a composite FK would try to null `public_id` too. Pointers are cleared explicitly in the deletion transaction (§4.3), and deferral makes insert ordering legal. |
 
 Consequence, stated plainly: **there is no cascading metadata deletion in the
 final design.** Review finding 1 flagged that the previous prose promised one
@@ -102,16 +129,22 @@ cascade entirely and drive deletion through §4.
 | `segments.speaker_id` belongs to the segment's revision | SQL: `UQ(revision_id,id)` on `speakers` + `FK (revision_id, speaker_id) -> speakers(revision_id, id)` DEF |
 | `artifacts.revision_id` belongs to `artifacts.run_id` | SQL: `UQ(id,run_id)` on `transcript_revisions` + `FK (revision_id, run_id) -> transcript_revisions(id, run_id)` |
 | `artifacts.job_id` equals its run's job | SQL: `FK (run_id, job_id) -> runs(id, job_id)` |
+| `jobs.timed_revision_id` is a timed revision of this job, if set | SQL composite FK to `transcript_revisions(id, job_id)` enforces ownership; the `has_timing=1` and "never downgraded to NULL while a timed revision exists" parts are repository rules (§3.6) |
+| `jobs.current_revision_id = X` implies `X`'s run is terminal | Repository validation against the transaction's final state (§3.5, §3.4) — intentionally *not* a constraint, because a first success makes the run terminal in the same commit that selects it |
 | At most one open attempt per job | SQL: partial unique index `ux_runs_one_open` |
+| A terminal status alone never authorizes output cleanup | Repository/cleanup rule: also requires `runs.worker_stopped_at_us IS NOT NULL` for the latest run, or `status='canceled'` reached through §4.3/§9.4 |
 | Segment ordinals are contiguous from 0 in a timed revision | Repository validation (gap check on insert batch) |
 | Timed revision ⇒ every segment has `start_s`/`end_s`; text-only ⇒ no segments and `text_body` set | SQL `CHK` on `transcript_revisions` + repository validation on segment batch |
 | `jobs.row_version` increases on every mutation | Repository increments; preconditions compare |
 | A `delete_pending`/`cleanup_pending` row accepts no new children | Repository validation: every insert checks `jobs.deletion_state IS NULL` and `recordings.state='active'` |
 
-Only two rules need application code because SQLite cannot express them:
-parent ordering/acyclicity and ordinal contiguity. Everything about *ownership*
-is a real constraint, so an out-of-job foreign key is rejected by SQLite, not by
-a hopeful assertion.
+Everything about *ownership* is a real constraint, so an out-of-job foreign key is
+rejected by SQLite, not by a hopeful assertion. Application code is needed only
+where SQLite cannot express the rule against the *final* state of a transaction:
+parent ordering/acyclicity, ordinal contiguity, the "selected revision's run is
+terminal" check, the `timed_revision_id` consistency rule, and the
+worker-confirmation gate. Each of those is checked inside the same transaction
+that makes the change, never as a separate read-then-write.
 
 ### 3.2 Parent revisions and cross-run history
 
@@ -123,19 +156,33 @@ child of that older revision. Provenance requirements for such a child:
 `selected_at_us` of the base. Cross-job parents are rejected by the composite
 FK, not by convention.
 
-### 3.3 `current_run_id` vs `current_revision_id`
+### 3.3 `current_run_id`, `current_revision_id`, `timed_revision_id`
 
 - `current_run_id` = the most recent attempt, successful or not. It may point at
   a failed/interrupted run; that is honest history, not an error state.
-- `current_revision_id` = the explicitly selected transcript. It must belong to
-  some run of the same job, but it does **not** have to belong to
+- `current_revision_id` = the explicitly selected transcript, and specifically
+  the revision whose **plaintext authority** TXT preview/download serve. It must
+  belong to some run of the same job, but it does **not** have to belong to
   `current_run_id`. A failed newer attempt therefore never steals the selection:
   the last successful revision from an older run stays current until an operator
   or pipeline promotes something else.
+- `timed_revision_id` = the revision whose **structured, timed representation**
+  words/JSON/SRT serve (§3.6). It is `NULL` only when the job has never had a
+  timed revision. Promoting a text-only revision leaves it untouched.
 - `current_revision_id` may be `NULL` (job accepted, nothing transcribed yet).
-  Setting it to non-`NULL` requires the target revision's run to be terminal.
-- The pointer changes only through promotion (§5 P3) or deletion (§4). There is
-  no "latest wins" default.
+- **The prerequisite is evaluated against the commit's own final state, not
+  before it.** The old wording — "setting `current_revision_id` requires the
+  target revision's run to be terminal" — was circular: a run becomes terminal
+  only in the very operation that first selects its revision. The rule is now
+  stated as an invariant of the resulting row set: *after this transaction
+  commits, if `current_revision_id` is non-`NULL`, the run owning that revision
+  has `ended_at_us IS NOT NULL` and a terminal status*. The first successful run
+  satisfies it inside `finalize_success` (§3.5). A promotion to a revision of an
+  already-terminal run satisfies it trivially. A promotion to a revision of an
+  open run is rejected — but that case never arises in the success path because
+  `finalize_success` closes the run and selects its revision together.
+- The pointers change only through `finalize_success` (§3.5), promotion of an
+  edit (§3.4), or deletion (§4). There is no "latest wins" default.
 
 ### 3.4 Preconditions and stale edits
 
@@ -153,28 +200,143 @@ sentinel so the two cases are distinguishable:
 sentinel object), so an editor that believe it starts from a blank transcript
 cannot silently overwrite an existing selection.
 
-**Conflict behavior (chosen):** the losing writer's child revision is **not
-retained**. Compare-pointer, insert-revision, insert-segments, insert-artifacts
+**Conflict behavior (chosen):** the losing writer's child revision is **not**
+retained. Compare-pointer, insert-revision, insert-segments, insert-artifacts
 and pointer-update happen in one `BEGIN IMMEDIATE` transaction; on mismatch the
 transaction rolls back, so no orphan draft history leaks into the revision list
-and the caller retries against the new current. Rejected alternative: retaining
+and the caller retries against the new current. Its already-published export
+files are left in place as unreferenced orphans (§5.3) — harmless, reported, and
+covered by the same "report first" rule (§4.6). Rejected alternative: retaining
 the conflicting child would require a selection UI and would make "current"
 ambiguous for downstream exports.
 
-Transaction content (all within one short `BEGIN IMMEDIATE`):
+Transaction content for the **edit/promotion** path — one short
+`BEGIN IMMEDIATE`, owned by `Repository.commit_revision` (§6), with all
+filesystem work already finished:
 
 1. load `jobs` row, check `deletion_state IS NULL`;
 2. compare `expected_current_revision_id` against `current_revision_id`;
-3. validate parent ownership/ordering and `row_version`;
-4. insert revision, segments, speakers;
-5. insert artifact rows for the newly rendered generation (bytes already durable
-   per §5 P1–P2 — no I/O here);
-6. update `current_revision_id`, `row_version`, `num_speakers`;
-7. append `job_event`;
-8. commit.
+3. validate parent ownership/ordering and `row_version`; the child revision reuses
+   its parent's `run_id`, so this path **requires** that run to be terminal — a
+   child of an open run is rejected (`Conflict{code:'run_open'}`). This is the
+   edit case only; the first-completion case is §3.5, where the same commit both
+   closes the run and selects its revision;
+4. insert revision, segments, speakers (ownership rows only; no new run);
+5. insert artifact rows (`state='published'`) for the newly rendered generations
+   whose bytes were prepared in §5.2 P1–P2 — no I/O here;
+6. update `current_revision_id`, and `timed_revision_id` per §3.6,
+   `row_version`, `num_speakers`;
+7. if the job was `complete`, `row_version`/`status` stay as-is; if it was
+   `failed`/`interrupted`, status becomes `complete` only when
+   `current_revision_id` is non-`NULL` (the §3.3 invariant);
+8. append `job_event`; commit.
 
 Consequence: two edits based on the same current revision cannot both become
 current — the second sees the first's pointer and receives `Conflict`.
+
+### 3.5 Atomic success finalization (the one legal first-completion path)
+
+The three old prerequisites formed a cycle: selecting a revision required its run
+to be terminal, terminalizing a run required a promoted revision, and completing
+the job required both. **The cycle is removed by validating against the
+transaction's final state and performing every step in one commit.**
+
+`Repository.finalize_success` — owner: **task 02** (`Repository`, called by task
+03's worker adapter). Bytes are already durable; this method does no file I/O.
+
+```python
+def finalize_success(self, public_id: str, run_id: str,
+                     attempt: FinalizeSuccess) -> FinalizeOutcome: ...
+```
+
+`FinalizeSuccess` (records.md) carries: `run_id`, the revision draft with
+`origin='machine'`, segments+speakers, `prepared_artifacts:
+tuple[PreparedArtifact, ...]` (paths/ids/sizes/sha256 already on disk), the
+observed compute summary, and the expected `row_version`.
+
+One `BEGIN IMMEDIATE` transaction:
+
+1. **Validate ownership against final state.** Job exists, `deletion_state IS
+   NULL` (tombstoned ⇒ `Conflict{code:'job_deleted'}`), job status is
+   `building_outputs` (or the `transcribing|diarizing|merging` set when timing
+   makes `building_outputs` unnecessary), `row_version` matches, run belongs to
+   the job, run is open (`ended_at_us IS NULL`, status in
+   `queued|transcribing|diarizing|merging|building_outputs`), and every
+   `PreparedArtifact` path is unique and not already claimed by a live artifact
+   row. **No step checks "a revision is already selected" as a prerequisite** —
+   reselecting is a different operation (§3.4).
+2. Insert `transcript_revision` (`origin='machine'`, `has_timing` per the
+   machine result), all `segments`, all `speakers` (ordinals contiguous).
+3. Insert one `artifacts` row per prepared file: `state='published'`,
+   `published_at_us`; `generation` assigned as `MAX(generation)+1` for
+   `(job_id,kind)` *inside this transaction* — the path does not contain it
+   (§5.1), so no such value had to be known before writing.
+4. Mark the run terminal: `status='complete'`, `stage=NULL`, `ended_at_us`,
+   observed compute. **This satisfies the §3.3 invariant for step 5 in the same
+   commit.**
+5. Set `jobs.current_run_id=run_id`, `current_revision_id=revision_id`,
+   `timed_revision_id=revision_id` when `has_timing=1` (else leave it, §3.6),
+   `status='complete'`, `completed_at_us`, clear `error_code`/`error_summary`,
+   `row_version+1`.
+6. Append `job_event(kind='run_completed')`; commit.
+
+`FinalizeOutcome` = `{job: Job, run: Run, revision: TranscriptRevision,
+artifacts: tuple[Artifact, ...]}`.
+
+Edge behavior, all inside the same transaction:
+
+| Situation | Result |
+|---|---|
+| stale `row_version` or run already terminal | `Conflict{code:'stale_state'}`; nothing written; caller re-reads and decides |
+| job tombstoned (`cleanup_pending`) | `Conflict{code:'job_deleted'}`; no rows, files left for cleanup/report |
+| cancellation requested before finalize | run is no longer in an open status ⇒ `Conflict{code:'run_canceled'}` taken path; the revision is **not** created |
+| cancellation requested *during* finalize | impossible to interleave: one writer, one TX. Whichever commits first wins; the loser retries and observes the terminal state |
+| DB commit fails | transaction rolls back: no revision, no segments, no artifact rows, run still open, job still `building_outputs`. Prepared files remain at unique paths as unreferenced orphans (§5.3) — never referenced, reported, not deleted |
+| invoked twice for the same run | second call sees `ended_at_us IS NOT NULL` ⇒ `Conflict{code:'stale_state'}`; idempotent *outcome* (no duplicate revision, no duplicate artifacts) |
+| job had a previous revision from a failed later attempt | `current_revision_id` moves to this run's revision only because this run is now terminal; a *failed* newer attempt still never moves it |
+
+Relationship to the other two operations, stated to remove overlap:
+
+- `finish_run(run_id, RunResult)` — **non-success terminalization only**
+  (`failed|interrupted|canceled`). It cannot create revisions or select
+  anything. `RunResult` (records.md) is the non-success type; `FinalizeSuccess`
+  is separate on purpose so "complete" is unreachable without a revision.
+- `Repository.commit_revision` (§3.4, §6) — **edits and reselection** on an
+  already-terminal run. It is the only path that changes `current_revision_id`
+  on a `complete` job.
+- `finalize_success` is the only way a run reaches `complete`, and it always
+  selects the revision it just created.
+
+### 3.6 Timed vs plaintext authority (`timed_revision_id`)
+
+The web app's authority is split in two, and the database records that split
+instead of collapsing it:
+
+- **Plaintext authority** — `jobs.current_revision_id`. TXT preview/download
+  serve this revision's text: `text_body` when `has_timing=0`, or text rendered
+  from segments when `has_timing=1`.
+- **Structured/timed authority** — `jobs.timed_revision_id`. Words
+  (`/api/words`), JSON, SRT and MCP timestamped retrieval serve this revision.
+
+Rules (repository-enforced inside the write transaction):
+
+1. `timed_revision_id IS NULL` ⇒ the job never had a timed revision ⇒ words/JSON/
+   SRT return today's `404`.
+2. Promoting a revision with `has_timing=1` sets `timed_revision_id` to it.
+3. Promoting a revision with `has_timing=0` (`text_only_manual`,
+   `text_only_import`) **leaves `timed_revision_id` unchanged**, so an edited
+   plaintext on a previously timed job preserves words/SRT access.
+4. `timed_revision_id` is never set to a revision with `has_timing=0`, and never
+   nulled while a timed revision of the job still exists. Deletion (§4) nulls it
+   only when the revision is actually being removed.
+5. The two pointers may therefore differ. That is a **normal, expected** state,
+   not a violation, and `finalize_success`/`commit_revision` must both be able to
+   produce it.
+
+Crucially: the preserved timings belong to the **structured source revision**.
+They are *not* an alignment of the edited plaintext, and nothing claims
+segment-level correspondence between the two. §10 spells out the user-visible
+consequences and what remains an open product decision.
 
 ## 4. Deletion protocol (durable tombstones, chosen design)
 
@@ -191,7 +353,7 @@ While a job is a tombstone (`jobs.deletion_state='cleanup_pending'`) everything
 needed to finish cleanup is retained and immutable:
 
 - `jobs.public_id`, `status` (frozen), `row_version`, `current_run_id`,
-  `current_revision_id`;
+  `current_revision_id`, `timed_revision_id`;
 - every `artifacts` row with `root_id`, `relative_path`, `kind`, `generation`,
   `state` (`delete_pending` → `deleted`), `deleted_at_us`;
 - every `runs`/`transcript_revisions`/`segments`/`speakers` row (needed so the
@@ -204,8 +366,11 @@ needed to finish cleanup is retained and immutable:
 ### 4.2 Job deletion ordering
 
 1. **Authorize.** `DELETE /api/jobs/{id}`. Rejected with `409 {code:'job_active'}`
-   unless `status` is terminal (`complete|failed|interrupted|canceled`) — see
-   §4.3 for active jobs. A tombstoned job returns the same ticket (idempotent),
+   unless `status` is terminal **and** the worker-confirmation gate (§4.3)
+   passes: `status IN ('complete','failed','interrupted')` with
+   `runs.worker_stopped_at_us IS NOT NULL` on the latest run, or
+   `status='canceled'` (which by §9.4 can only be reached through the
+   confirmation). A tombstoned job returns the same ticket (idempotent),
    not 404/409.
 2. **Tombstone (one TX).** `deletion_state='cleanup_pending'`, `row_version+1`,
    insert `deletion_log(pending)`, and set `state='delete_pending'` on every
@@ -231,17 +396,35 @@ already-missing).
 
 ### 4.3 Active jobs and terminal worker confirmation
 
-Deleting a running job is refused, not raced. The only path is:
+A status label is not evidence that nothing is writing. Two different facts are
+recorded separately (`§2.1`): `runs.ended_at_us` (*the attempt is finished*) and
+`runs.worker_stopped_at_us` (*no process can still write this job's files*).
+Deletion requires both.
 
-1. `POST /api/jobs/{id}/cancel` → status `cancel_requested` (a request, not a
-   completion);
-2. the worker path reaps its child PIDs and, only when no worker can still write
-   to the job directory, persists terminal `canceled`;
-3. only then can step 1 of §4.2 authorize deletion.
+Cancellation has two shapes, and they are not the same operation:
 
-`cancel_requested` is never treated as terminal for cleanup purposes. Physical
-deletion of a directory a live worker may still be writing into could resurrect
-files after `unlink` — hence the confirmation requirement.
+- **Queued cancellation (no worker ever launched).** `runs.worker_pid IS NULL`
+  and no child process exists. `cancel_requested` → `canceled` in one
+  `BEGIN IMMEDIATE` from the route or from startup recovery, setting
+  `ended_at_us` and `worker_stopped_at_us` together. Nothing to reap.
+- **Active cancellation (worker running).** `POST /api/jobs/{id}/cancel` records
+  `cancel_requested` and the request time; it does **not** kill anything. A
+  reaper (the worker's own path where possible, otherwise startup recovery)
+  terminates the child PIDs recorded for the run, then confirms no descendant can
+  write. Only then does one transaction set the run and job to `canceled`, with
+  `ended_at_us` and `worker_stopped_at_us`, and append `run_canceled`.
+
+The gate, as a predicate the repository evaluates in the deletion transaction:
+
+```
+terminal(status) AND (status = 'canceled' OR runs.worker_stopped_at_us IS NOT NULL)
+```
+
+`cancel_requested` is never terminal for cleanup purposes. Physical deletion of a
+directory a live worker may still be writing into could resurrect files after
+`unlink` — hence the confirmation requirement, and hence its placement **inside
+the write transaction** instead of a pre-check. §9.4/§9.5 define how the
+confirmation is obtained and what happens when it cannot be.
 
 ### 4.4 Recording deletion (separate from job/output deletion)
 
@@ -277,6 +460,9 @@ argument, not a heuristic — but it depends on **one app process per database**
 | between unlink and the per-file TX | file gone, row still `delete_pending` | next pass finds it missing → success |
 | mid step 4 | impossible: single TX | — |
 | after step 4, log not yet read | log `complete`, rows gone | `DELETE` returns 404; log proves completion |
+| crash after `cancel_requested`, before any reap | run open, `worker_stopped_at_us NULL` | §9.3: queued ⇒ `canceled`; active ⇒ reap then `interrupted`/`canceled`; never delete yet |
+| crash mid-reap during active cancellation | run open or `cancel_requested`, `worker_stopped_at_us NULL` | §9.3 reaps or, if liveness is unprovable, `interrupted` + `409 worker_unconfirmed` (§9.5) |
+| crash after reap, before the terminal TX | process gone, no durable confirmation | startup probes the recorded PIDs, finds none alive, and commits `interrupted` setting `worker_stopped_at_us`; deletion then legal |
 
 Idempotency rules: repeating cleanup never fails on an already-deleted file and
 never resurrects a row; repeating the delete request on a tombstone is a no-op
@@ -305,74 +491,132 @@ Every published generation gets its own path; nothing durable is ever
 overwritten:
 
 ```
-<artifact_root>/jobs/<public_id>/<revision_id>/<kind>-g<generation>-<artifact_id>.<ext>
+<artifact_root>/jobs/<public_id>/<revision_id>/<kind>-<artifact_id>.<ext>
 ```
 
-No group name appears in a durable path (group rename is metadata-only), and no
-file is reused across generations. `UQ(root_id,relative_path)` on `artifacts`
-makes a duplicate destination a constraint error rather than a silent overwrite.
+`artifact_id` is a UUID allocated **before** any bytes are written (during
+prepare), and `generation` deliberately does **not** appear in the path; it is
+metadata ordering assigned inside the commit transaction (§3.5 step 3). That
+removes the old ordering trap where a path depended on a number that could only
+be known after the transaction. No group name and no job filename appear in a
+durable path.
+
+`UQ(root_id,relative_path)` makes a duplicate destination a constraint error
+rather than a silent overwrite — but that check happens *after* the file exists,
+so it is **not** the overwrite protection. Publication itself is no-clobber:
+
+- staging file is created with `O_CREAT|O_EXCL`;
+- the move to the final path uses `renameat2(RENAME_NOREPLACE)` where available,
+  `link()` + `unlink()` of the staging name otherwise (fails with `EEXIST`).
+
+A collision is therefore an error that leaves the existing file untouched, never
+a replacement. This matters because two app processes *could* be pointed at one
+root even though only one may own the database (§9).
 
 Legacy imports keep their original filenames as imported artifact rows
 (`relative_path` = legacy path, `state='published'`). They are immutable and are
 never overwritten by new generations.
 
-### 5.2 Sequence
+### 5.2 Sequence (filesystem first, one commit second)
 
-| Step | Where | Action |
-|---|---|---|
-| P1 | outside TX | Render bytes into `<root>/staging/<uuid>.tmp` |
-| P2 | outside TX | `fsync` where supported, then rename to the final unique path |
-| P3 | one `BEGIN IMMEDIATE` | Validate the §3.4 precondition; insert artifact rows (`state='published'`) for **all** outputs of this generation; update `current_revision_id`/`row_version`; mark superseded artifacts `state='delete_pending'` (retained, never unlinked here); append `job_event`; commit |
-| P4 | outside TX | Post-commit cleanup of `delete_pending` files (idempotent, §4 semantics) |
-| P5 | outside TX | Report leftover staging files as orphans |
+Two layers, one owner per layer. `ArtifactService.prepare` (task 05) does all
+file work and **commits nothing**; `Repository` (task 02) does the only commit.
+Nested or independent commits are prohibited.
 
-Rendering, hashing, `fsync`, `rename` and `unlink` all happen outside SQL
-transactions — the transaction only flips metadata.
+| Step | Where | Owner | Action |
+|---|---|---|---|
+| P1 | outside TX | `ArtifactService.prepare` | Allocate `artifact_id` per output, choose the final path from it, render bytes into `<root>/staging/<artifact_id>.tmp` with `O_EXCL` |
+| P2 | outside TX | `ArtifactService.prepare` | `fsync` file (+ parent dir where supported), no-clobber move to the unique final path, `stat` size, `sha256` the bytes, return `PreparedArtifact(id, kind, root_id, relative_path, size_bytes, sha256, media_type)` — **no database row, no `Artifact` object** |
+| P3 | one `BEGIN IMMEDIATE` | `Repository.finalize_success` (§3.5) or `Repository.commit_revision` (§3.4) | Validate ownership/precondition, insert revision+segments+speakers, insert artifact rows `state='published'` with `generation=max+1`, update run/job state and pointers, append event, commit |
+| P4 | outside TX | caller (task 03/04) | Report leftovers, run §4.6 reconciliation; **no deletion** (see 5.4) |
+
+If P2 fails part-way, some files exist with no rows. They are unreferenced
+orphans by construction, because their ids/paths only get referenced by a P3 that
+never ran. A retry allocates **new** ids, so a half-published set can never be
+mistaken for a complete one.
 
 ### 5.3 Failure behavior
 
-| Failure | Result |
-|---|---|
-| P1 staging write fails | No rows, nothing published; staging garbage is reported; retry is safe |
-| P2 fails after some renames (partial multi-file publication) | Files exist at unique final paths with **no** artifact rows → genuinely unreferenced orphans; reported by §4.6; a retry publishes a **new** generation with new ids/paths, so the orphans can never be mistaken for the current set |
-| P3 DB commit fails | The previously selected revision and all its artifact rows are untouched and still selected — the promoted bytes were never referenced, so **old metadata cannot point at new bytes**. New files are orphans. |
-| Crash between P2 and P3 | Same as P3 failure |
-| P4 cleanup fails | `delete_pending` rows retained; retried; exports unaffected |
-| P5 | report only |
+| Failure | Durable result | Consequence |
+|---|---|---|
+| P1 staging write fails | no rows, no final files | retry is safe; staging garbage reported |
+| P2 fails after some moves (partial multi-file publication) | files at unique final paths, **no** artifact rows | genuinely unreferenced orphans; reported, not deleted (5.4) |
+| DB commit fails in P3 | rows unchanged; previously selected revision and its artifacts still selected | **the old metadata cannot point at new bytes** — the new files were never referenced |
+| crash between P2 and P3 | same as commit failure | reaper/retry; orphans reported |
+| collision at P2 | existing file untouched, `EEXIST` surfaced | retry with a new id; never an overwrite |
+| P4 reconciliation fails | nothing | exported state unaffected |
 
-The safety property, stated as the acceptance criterion: *a failed
-publication/promotion cannot leave the previously selected revision pointing at
-newly generated bytes*, because promotion is one atomic commit over rows that
-point at paths written earlier and never overwritten.
+The acceptance property, restated exactly: *a failed publication/promotion
+cannot leave the previously selected revision pointing at newly generated bytes*,
+because promotion is one atomic commit over rows that point at paths written
+earlier and never overwritten, and the reference is created only in that commit.
 
-### 5.4 Referenced vs unreferenced
+### 5.4 Referenced vs unreferenced, and who may authorize deletion
 
-- **Currently referenced:** an `artifacts` row with `state='published'` that is
-  reachable from `jobs.current_revision_id` (transcript exports) or belongs to a
-  live run (`audio_conversion`).
-- **Genuinely unreferenced:** a file at a path with no artifact row, or a row in
-  `delete_pending` that has been explicitly superseded.
+Three distinct categories — the previous text collapsed the first and third:
 
-Only the second category may be reported as garbage, and only rows already in
-`delete_pending` may be unlinked by the automatic pass.
+1. **Referenced.** An `artifacts` row with `state='published'` selected by the
+   resolution rule in 5.5 for `current_revision_id`, `timed_revision_id`, or a
+   live run's `audio_conversion`. **Never** deletable.
+2. **Retained, not referenced.** Published artifacts of a superseded revision or
+   an older generation of a selected one. They are real history: `has_timing=0`
+   edits keep the timed revision's exports exactly so words/SRT stay browsable
+   (§3.6), and reselecting a historical revision must resolve to files that still
+   exist. **Retained by default while Q9 is open.**
+3. **Genuinely unreferenced.** A file with no artifact row at all (publication
+   leftovers, §5.2 P2/P3 crashes, lost-staging debris), or a row in
+   `delete_pending`.
 
-### 5.5 How existing preview/download routes resolve
+Promotion **authorizes nothing.** It only inserts published rows and moves
+pointers. It never sets `delete_pending`, and it never unlinks. This is the
+finding-5 fix: previously promotion marked superseded artifacts
+`delete_pending`, which silently destroyed retained history under an unresolved
+retention policy.
 
-There is no durable file named after the job's mutable filename any more. The
-routes resolve through metadata:
+Cleanup of category 2 requires an explicit, recorded authorization: a
+`deletion_log` row plus an operator/retention policy (`Q9`), executed through the
+§4.2 per-file protocol. Cleanup of category 3 is **report-only** unless it is
+already `delete_pending` for some other authorized reason (§4.6).
 
-1. look up the job; select the artifact where
-   `job_id = public_id AND kind = <requested kind> AND state='published'` and
-   (`revision_id = jobs.current_revision_id` or `kind='audio_conversion'`);
-2. resolve `(root_id, relative_path)` through the root mapping;
-3. stream/preview it.
+### 5.5 Deterministic artifact resolution (and how routes use it)
 
-For legacy jobs, the same query returns the imported legacy artifact whose
-`relative_path` *is* the legacy filename, so `/api/preview/{id}/txt` and
-`/api/download/{id}/{kind}` keep working without durable paths depending on
-mutable names. `/api/words/{id}` and `.../json` resolve the selected revision's
-`transcript_json` artifact. A missing kind keeps today's `404 "No <kind> file
-for this job"`.
+Resolution is a single query with an explicit, total ordering — never an
+unordered `LIMIT 1`:
+
+```sql
+SELECT * FROM artifacts
+ WHERE job_id = :job_id AND kind = :kind AND revision_id = :revision_id
+   AND state = 'published'
+ ORDER BY generation DESC, created_at_us DESC, id DESC
+ LIMIT 1;
+```
+
+`kind`/`revision` are chosen by role — `ArtifactRole` is exactly
+`'current_text' | 'timed' | 'run_audio'`: `transcript_txt` from
+`jobs.current_revision_id`; `transcript_json`/`subtitle_srt`/words from
+`jobs.timed_revision_id`; `audio_conversion` from the latest run of the job.
+If that revision id is `NULL`, or no `published` row exists, the response is
+today's `404 "No <kind> file for this job"`.
+
+**Missing or previously deleted exports.** If a revision is selected and its
+artifact row is `missing`/`deleted`/absent, the routes do not fail silently:
+`ensure_exports(public_id, revision_id, kinds)` (task 05) renders from the
+**immutable revision data** (segments/`text_body`, no source audio needed for
+TXT/SRT/JSON), `prepare`s new unique paths, and calls `Repository.commit_revision`
+with `expected_current_revision_id=revision_id` so the promotion is conditional on
+the pointer not having moved. Regeneration therefore cannot race a concurrent
+edit, and it never overwrites the (possibly recoverable) old file.
+
+Existing routes keep their URLs and payload shapes; they just resolve through
+this rule instead of a durable file named after the job:
+
+- `/api/preview/{id}/txt`, `/api/download/{id}/txt` → `transcript_txt` of
+  `current_revision_id`;
+- `/api/preview|download/{id}/srt` and `/api/words/{id}` → structured authority
+  (`timed_revision_id`), so a plaintext save keeps them working (§10);
+- `/json` → `transcript_json` of `timed_revision_id`;
+- legacy jobs resolve to their imported artifact whose `relative_path` *is* the
+  legacy filename.
 
 ## 6. Repository and service interfaces
 
@@ -381,46 +625,64 @@ Typed records, optionality, defaults, and versioning are in
 
 ```python
 class Repository:                                  # task 02 — storage/repository.py
+    # Reads / catalog
     def create_job(self, draft: JobDraft) -> Job: ...
     def get_job(self, public_id: str) -> Job | None: ...
     def list_jobs(self, query: JobQuery) -> Page[JobSummary]: ...
+    def get_transcript(self, public_id: str,
+                       revision_id: str | None = None) -> TranscriptRevision | None: ...
+    def list_segments(self, revision_id: str, page: SegmentQuery) -> Page[Segment]: ...
+    def resolve_artifact(self, public_id: str, kind: ArtifactKind,
+                         role: ArtifactRole) -> Artifact | None: ...   # §5.5 ordering
+
+    # State transitions (each is one BEGIN IMMEDIATE; never nested)
     def transition_job(self, public_id, expected: set[JobStatus],
                        target: JobStatus, event: JobEventDraft,
                        *, expected_version: int) -> Job: ...
     def create_run(self, public_id: str, draft: RunDraft) -> Run: ...
-    def finish_run(self, run_id: str, result: RunResult) -> Run: ...
-    def add_transcript_revision(self, public_id: str, draft: RevisionDraft,
-                                expected_current_revision_id: str | None | Unset,
-                                make_current: bool = True) -> TranscriptRevision: ...
-    def get_transcript(self, public_id: str,
-                       revision_id: str | None = None) -> TranscriptRevision | None: ...
-    def list_segments(self, revision_id: str, page: SegmentQuery) -> Page[Segment]: ...
+    def finish_run(self, run_id: str, result: RunResult) -> Run: ...      # non-success only
+    def finalize_success(self, public_id: str, run_id: str,
+                         attempt: FinalizeSuccess) -> FinalizeOutcome: ...  # §3.5
+    def commit_revision(self, public_id: str, draft: RevisionDraft,
+                        expected_current_revision_id: str | None | Unset,
+                        prepared: tuple[PreparedArtifact, ...] = (), *,
+                        expected_version: int) -> RevisionOutcome: ...      # §3.4
+    def mark_worker_stopped(self, run_id: str, *, expected_version: int) -> Run: ...
     def set_group(self, public_id: str, group_id: str | None,
                   *, expected_version: int) -> Job: ...
 
 class JobService:                                   # task 05 — services/jobs.py
-    def accept_job(self, draft: JobDraft, run: RunDraft) -> Job: ...
+    def accept_job(self, draft: JobDraft, run: RunDraft) -> Job: ...     # §9.2
     def request_cancel(self, public_id: str, *, expected_version: int) -> Job: ...
     def retry_job(self, public_id: str, run: RunDraft, *, expected_version: int) -> Run: ...
     def delete_job(self, public_id: str) -> DeletionTicket: ...
     def run_cleanup(self, limit: int = 100) -> CleanupReport: ...
 
-class ArtifactService:                              # task 04 — storage/files.py
-    def stage(self, kind: ArtifactKind, data: bytes) -> StagedArtifact: ...
-    def publish(self, run_id: str, revision_id: str | None,
-                staged: list[StagedArtifact], generation: int) -> list[Artifact]: ...
-    def resolve_current(self, public_id: str, kind: ArtifactKind) -> Artifact | None: ...
-    def cleanup_pending(self, limit: int = 100) -> CleanupReport: ...
+class ArtifactService:                              # task 04 — storage/files.py (P1/P2 only)
+    def prepare(self, public_id: str, revision_id: str, kind: ArtifactKind,
+                data: bytes) -> PreparedArtifact: ...     # writes bytes, commits nothing
+    def resolve_path(self, artifact: Artifact) -> Path: ...
+    def cleanup_delete_pending(self, limit: int = 100) -> CleanupReport: ...
+
+class ExportService:                                # task 07 — services/exports.py
+    def render(self, revision: TranscriptRevision, kinds: tuple[ArtifactKind, ...]
+               ) -> tuple[PreparedArtifact, ...]: ...
+    def ensure_exports(self, public_id: str, revision_id: str,
+                       kinds: tuple[ArtifactKind, ...]) -> tuple[Artifact, ...]: ...  # §5.5
 
 class TranscriptService:                            # task 06 — services/transcripts.py
     def add_revision(self, public_id: str, draft: RevisionDraft,
-                     expected_current_revision_id: str | None | Unset) -> TranscriptRevision: ...
+                     expected_current_revision_id: str | None | Unset,
+                     *, expected_version: int) -> RevisionOutcome: ...
     def save_text_only(self, public_id: str, text: str,
-                       expected_current_revision_id: str | None | Unset) -> TranscriptRevision: ...
+                       expected_current_revision_id: str | None | Unset,
+                       *, expected_version: int) -> RevisionOutcome: ...
     def rename_speaker(self, public_id, old: str, new: str,
-                       expected_current_revision_id) -> TranscriptRevision: ...
+                       expected_current_revision_id, *, expected_version: int
+                       ) -> RevisionOutcome: ...
     def merge_speakers(self, public_id, sources: list[str], target: str,
-                       expected_current_revision_id) -> TranscriptRevision: ...
+                       expected_current_revision_id, *, expected_version: int
+                       ) -> RevisionOutcome: ...
 
 class CatalogService:                               # task 08 — services/catalog.py
     def create_group(self, name: str) -> Group: ...
@@ -429,6 +691,18 @@ class CatalogService:                               # task 08 — services/catal
                           entries: list[DictionaryEntryDraft]) -> None: ...
     def resolve_dictionary(self, group_id: str | None) -> list[DictionaryEntry]: ...
 ```
+
+**Composition rule (finding 4).** Every write is
+`prepare` (filesystem, no DB) → exactly one `Repository` unit-of-work call.
+`ArtifactService.publish` no longer exists: it could not tell whether it was
+supposed to commit, and a service that both writes bytes and commits rows is how
+nested independent commits appear. `TranscriptService.*` and `ExportService.*`
+never call `Repository` more than once per user action, and the route layer never
+composes two repository calls into one logical write.
+
+`RevisionOutcome` = `{revision: TranscriptRevision, job: Job, artifacts:
+tuple[Artifact, ...]}`. `PreparedArtifact`/`FinalizeSuccess`/`FinalizeOutcome`
+are declared in `records.md`.
 
 `Page[T]` returns `items`, `next_cursor`, `has_more`; cursors are opaque and
 filter-bound. Errors are typed: `ValidationError` (bad caller data → 400),
@@ -442,10 +716,10 @@ Ownership map (no task invents a second interface):
 | Interface | Owner | Consumers |
 |---|---|---|
 | `Repository`, `storage/database.py`, `storage/schema.py` | 02 | 03–09 |
-| `ArtifactService`, `storage/paths.py` | 04 | 05, 06, 07, 09 |
-| `JobService`, durable transitions, one-open-run guard | 05 | 09, 10 |
+| `ArtifactService` (prepare only), `storage/paths.py` | 04 | 05, 06, 07, 09 |
+| `JobService`, durable transitions, one-open-run guard, cancel/reap | 05 | 09, 10 |
 | `TranscriptService` (structured + text-only + speakers) | 06 | 07, 09 |
-| `ExportService` (renders, calls `ArtifactService.publish`) | 07 | 09 |
+| `ExportService` (renders `PreparedArtifact`s, `ensure_exports`) | 07 | 09 |
 | `CatalogService` (groups, dictionary precedence) | 08 | 09 |
 | Route adaptation | 09 | browser |
 | MCP parity | 10 | proxy |
@@ -507,18 +781,27 @@ Anything not listed is rejected with `409 Conflict`. Every transition carries
 | From | To | Condition |
 |---|---|---|
 | — | `queued` | atomic acceptance of job + first run (§9.2) |
-| `queued` | `transcribing` | worker claim, compare-and-set |
-| `queued` | `cancel_requested` | operator cancel |
+| `queued` | `transcribing` | worker claim, compare-and-set (records `worker_pid`) |
+| `queued` | `cancel_requested` | operator cancel while still enqueued |
+| `queued` | `canceled` | queued cancellation with `worker_pid IS NULL` — no process to reap, so `ended_at_us` and `worker_stopped_at_us` are set in the same transaction (§4.3) |
 | `queued` | `failed` | enqueue/setup failure, `error_code` set |
-| `queued` | `interrupted` | crash recovery at startup |
+| `queued` | `interrupted` | crash recovery at startup: durable `queued` row claims no live worker |
 | `transcribing` | `diarizing` \| `failed` \| `cancel_requested` \| `interrupted` | stage result / error / cancel request / crash |
 | `diarizing` | `merging` \| `failed` \| `cancel_requested` \| `interrupted` | same |
 | `merging` | `building_outputs` \| `failed` \| `cancel_requested` \| `interrupted` | same |
-| `building_outputs` | `complete` \| `failed` \| `cancel_requested` \| `interrupted` | `complete` additionally requires a selected revision and published artifacts |
-| `cancel_requested` | `canceled` | **only** after terminal worker confirmation |
-| `cancel_requested` | `failed` | worker died without a clean stop |
+| `building_outputs` | `complete` | **one** `finalize_success` transaction (§3.5): the revision, its segments/speakers, the artifact rows and the terminal run state come into existence in that same commit. There is no precondition "a revision is already selected". |
+| `building_outputs` | `failed` \| `cancel_requested` \| `interrupted` | error / cancel request / crash |
+| `cancel_requested` | `canceled` | **only** after the worker-stop confirmation is durably obtained (`worker_stopped_at_us` set), §9.4 |
+| `cancel_requested` | `failed` | worker died on its own without a clean stop, so the attempt is an error rather than a cancelled run |
+| `cancel_requested` | `interrupted` | crash/startup where it cannot be established that the worker stopped (§9.5) — recovery path, not a dead end |
 | `failed` \| `interrupted` \| `canceled` | `queued` | explicit operator retry; **must** create a new run in the same transaction |
-| `complete` | — | terminal; only deletion |
+| `complete` | — | terminal; edits create revisions (§3.4), never a status change |
+
+Job status and its latest run status move in the same transaction, and the
+one-open-run index (`ended_at_us IS NULL`) makes "two open attempts" impossible.
+Any transition to `canceled|failed|interrupted|complete` sets
+`runs.ended_at_us`; only `canceled` requires `worker_stopped_at_us` as well,
+because only it asserts "the worker was stopped rather than merely gone".
 
 There is no `complete → complete` overwrite and no implicit retry/resume.
 
@@ -542,6 +825,57 @@ Supported processing: one app process per database and one GPU-consuming queue
 worker (`app.py:411-418,2080-2089`). SQLite does not coordinate multiple
 in-memory schedulers, and §4.4's serialization argument depends on it.
 
+### 9.3 Startup recovery (including cancellation)
+
+On start, after opening the database, the app reconciles every **open run**
+(`ended_at_us IS NULL`) before serving requests. It never guesses from a status
+string alone; it decides from the recorded process facts (`worker_pid`,
+`cancel_requested_at_us`, `ended_at_us`) plus a liveness probe of the recorded
+PID and its recorded descendants.
+
+| Durable pre-state of the open run | Determination | Transition |
+|---|---|---|
+| `queued`, `worker_pid IS NULL`, not in the queue | never launched, nothing to reap | `queued → interrupted` (unless a restart policy re-enqueues it — Q5) |
+| `queued`, cancel requested, `worker_pid IS NULL` | queued cancellation | `→ canceled` with `ended_at_us`+`worker_stopped_at_us` (§4.3) |
+| `transcribing|diarizing|merging|building_outputs`, `worker_pid` dead, no descendants | crash, no writer remains | `→ interrupted`, set `worker_stopped_at_us` (probe is the evidence) |
+| any active status, `worker_pid` alive (e.g. orphan after supervisor restart) | a writer still exists | reap it (terminate, wait, confirm) then `→ interrupted`; never delete while it runs |
+| `cancel_requested`, `worker_pid` dead | worker died between request and confirmation | `→ failed` (an error, not a completed cancel) |
+| `cancel_requested`, worker alive | finish the cancellation | reap, confirm, then `→ canceled` (§9.4) |
+| `cancel_requested`, liveness **undeterminable** (foreign host, unreadable `/proc`, PID reuse ambiguity) | cannot prove safety | `→ interrupted` with `worker_stopped_at_us` left `NULL`, so the derived `cleanup_blocked` report state applies: deletion is refused until an operator confirms (§9.5) |
+
+Recovery writes exactly one transaction per run and appends `run_recovered`.
+`interrupted` is therefore reachable from every active status **and** from
+`cancel_requested`; the earlier matrix omission was the bug (finding 3).
+
+### 9.4 Worker-stop confirmation
+
+`worker_stopped_at_us` is obtained only by an affirmative act:
+
+1. terminate each recorded descendant (process group first, then direct PIDs),
+2. `waitpid` until reaped **and** probe that no PID in the recorded set is alive,
+3. only then `Repository.mark_worker_stopped(run_id)` in a `BEGIN IMMEDIATE` that
+   also sets `ended_at_us` and the terminal status.
+
+Ordering is deliberate: files are cleaned **after** this commit (§4.2), never
+before, so a surviving child cannot recreate files after `unlink`. A status
+label alone — including `canceled` written by a previous process that died before
+confirming — never authorizes deletion, which is why stage 1 of §4.2 evaluates the
+gate predicate inside the deletion transaction.
+
+### 9.5 When confirmation is impossible
+
+If liveness cannot be determined (see §9.3), the contract does **not** degrade to
+"assume it stopped". The run becomes `interrupted` with `worker_stopped_at_us`
+left `NULL` — that durable fact *is* the block; `cleanup_blocked` is a derived
+report label, not a stored column, so there is no second source of truth to keep
+in sync. Output deletion returns `409 {code:'worker_unconfirmed'}` because stage 1
+of §4.2 evaluates the gate predicate and finds no confirmation. Publication and
+reads remain permitted because they never write into a directory a foreign process
+might still own. Clearing the block means recording a confirmation: an
+`operator_confirmation` row (`run_id`, actor, timestamp, note) after which
+`worker_stopped_at_us` may be set by an authorized path. Who may assert it is
+**OPEN DECISION Q11**.
+
 ## 10. Transcript revision contracts
 
 The canonical structured transcript is a revision's ordered segments and
@@ -553,25 +887,49 @@ revision-aware. TXT and SRT are renderings with versioned generator metadata;
 imported manual TXT is never silently replaced.
 
 **Text-only revisions** (`origin IN ('text_only_manual','text_only_import')`,
-`has_timing=0`):
+`has_timing=0`): stored as `transcript_revisions.text_body` verbatim — exact
+characters, exact newlines, UTF-8, no synthesized speaker prefixes, no invented
+timings; **zero** `segments` rows, no `speakers` rows, `word_data_json` never
+fabricated; TXT export is the `text_body` byte-for-byte.
 
-- stored as `transcript_revisions.text_body` verbatim — exact characters, exact
-  newlines, UTF-8, no synthesized speaker prefixes, no invented timings;
-- **zero** `segments` rows, no `speakers` rows, `word_data_json` never
-  fabricated;
-- TXT export is the `text_body` byte-for-byte;
-- `GET /api/words/{id}` returns today's `404 "Word data not found"` for a
-  selected text-only revision (a TXT-only job already behaves this way), so no
-  empty-words payload is invented and no existing consumer gets a new shape;
-- `GET /api/preview|download/{id}/srt` returns today's
-  `404 "No srt file for this job"` — SRT is never generated from unaligned text;
-- timestamped MCP retrieval excludes text-only revisions and reports the
-  transcript as unaligned, matching today's TXT-only behavior;
-- manual `POST /api/transcript/{id}` becomes `save_text_only`, creating a
-  text-only child revision; it never mutates a timed revision or its SRT.
+### 10.1 Two different situations, not one
 
-Whether the editor should later offer a structured revision editor instead of
-text-only saves is **OPEN DECISION Q2**.
+The old text conflated them and used the first to justify a behavior change in
+the second (finding 2):
+
+**(a) Genuinely TXT-only job** — imported or created with no timed revision ever.
+`timed_revision_id IS NULL` forever. `GET /api/words/{id}` returns today's
+`404 "Word data not found"`; `GET /api/preview|download/{id}/srt` returns
+`404 "No srt file for this job"`; timestamped MCP retrieval reports the
+transcript as unaligned. This **is** today's behavior for such jobs and the
+contract keeps it.
+
+**(b) Timed job receiving a plaintext edit** — `POST /api/transcript/{id}` on a
+job whose timed revision exists. Today the route rewrites the TXT file only, and
+word JSON and SRT remain fully retrievable afterwards (`app.py` manual-save
+handler). The contract **preserves that** via the split authority of §3.6:
+
+| Operation | Serves | After a plaintext save on a timed job |
+|---|---|---|
+| TXT preview/download | `current_revision_id` (`text_only_manual` child) | **new** edited text |
+| words / JSON / SRT / MCP timings | `timed_revision_id` (unchanged parent) | **unchanged parent**, still served |
+| speaker rename/merge | operate on the **timed** revision, creating its child | unchanged behavior |
+| MCP segment hashes | computed from `timed_revision_id` | unchanged |
+
+So a plaintext save changes what TXT says and changes nothing about timed data
+availability. No 404 is introduced. This is *not* an approval of the semantics:
+the served timings belong to the structured source revision and are **not** an
+alignment of the edited plaintext, and the UI must say so (the words carry the
+parent's `revision_id`, so a client can detect the divergence). Treating the
+plaintext edit as authoritative for timings, generating SRT from unaligned text,
+or collapsing `timed_revision_id` onto the text-only revision are all
+**explicitly unapproved** and blocked on **OPEN DECISION Q2**. If an operator
+later approves a different policy, the change must land as an announced API change,
+not as a side effect of the migration.
+
+Manual save never mutates a timed revision's rows and never overwrites a
+published SRT: it creates a text-only child and renders a new TXT generation
+(§5.1).
 
 ## 11. Dictionary scope
 
@@ -649,9 +1007,10 @@ interview data. Two kinds, kept distinct:
   verified by mutating `0.125001` → `0.125002` in a fixture and observing two
   failures, then reverting.
 
-Covered: job detail, words retrieval, manual save (TXT only; words JSON and SRT
-byte-identical), speaker rename, speaker merge, preview/download resolution, and
-recorded 400/404 error bodies.
+Covered: job detail, words retrieval, manual save (TXT changes **and** words/SRT
+are re-fetched afterwards and compared to their pre-save responses, pinning the
+§10.1 requirement), speaker rename, speaker merge, preview/download resolution,
+and recorded 400/404 error bodies.
 
 **Not covered here, and not claimed:** SQLite migration correctness, crash
 safety, fault injection, transactional invariants, filesystem durability,
@@ -662,16 +1021,16 @@ belong to tasks 02–04 and 11 and require the SQLite implementation to exist.
 
 | Task | Proposed ownership and dependency |
 |---|---|
-| 02 — schema/repository | `storage/database.py`, `schema.py`, `repository.py`, typed records, constraint tests (including the composite FKs of §3.1). Depends on this review. |
-| 03 — importer | `storage/legacy_import.py`, normalized records/report schema. Depends on 02. |
-| 04 — media roots/files | `storage/paths.py`, `files.py`, `ArtifactService`, staged publication and cleanup (§4.2/§5). Depends on 02. |
-| 05 — jobs/queue | `services/jobs.py`, transitions (§9), deletion tickets, one-process guard. Depends on 02, 04. |
+| 02 — schema/repository | `storage/database.py`, `schema.py`, `repository.py`, typed records, constraint tests (composite FKs of §3.1), **`finalize_success`** (§3.5), **`commit_revision`** (§3.4), `resolve_artifact` (§5.5), `mark_worker_stopped`. Depends on this review. |
+| 03 — importer | `storage/legacy_import.py`, normalized records/report schema, worker adapter that calls `finalize_success`/`finish_run`. Depends on 02. |
+| 04 — media roots/files | `storage/paths.py`, `files.py`, **`ArtifactService.prepare`** (filesystem only, no commit), no-clobber publication, cleanup (§4.2/§5.2). Depends on 02. |
+| 05 — jobs/queue | `services/jobs.py`, transitions (§9), cancellation reaping and startup recovery (§9.3–9.5), deletion tickets, one-process guard. Depends on 02, 04. |
 | 06 — transcript revisions | `services/transcripts.py`, structured + text-only revisions, speakers, preconditions (§3.4). Depends on 02, 04. |
-| 07 — exports | `services/exports.py`, renders and publishes (§5). Depends on 05, 06. |
+| 07 — exports | `services/exports.py`: `render` → `PreparedArtifact`s, `ensure_exports` regeneration (§5.5). Depends on 04, 06 (and 05 for run context). |
 | 08 — groups/dictionaries | `services/catalog.py`, group lifecycle, dictionary scopes (§11). Depends on 02. |
-| 09 — browser/API parity | Adapt route handlers; keep the `api/` fixtures green. Depends on 05–08. |
-| 10 — MCP parity | Proxy stays HTTP-only; validate listing/search/retrieval parity. Depends on 09. |
-| 11 — operations | Backup/restore, integrity/FK checks, report-only reconciliation, lock/read-only/full-disk drills, rollback runbook. Depends on 02–10. |
+| 09 — browser/API parity | Adapt route handlers to `resolve_artifact`/`ensure_exports`; keep the `api/` fixtures green. Depends on 05–08. |
+| 10 — MCP parity | Proxy stays HTTP-only; validate listing/search/retrieval parity and text-only/MCP timing behavior (§10.1). Depends on 09. |
+| 11 — operations | Backup/restore, integrity/FK checks, report-only reconciliation, retention execution (Q9), lock/read-only/full-disk drills, rollback runbook. Depends on 02–10. |
 | 12 — validation/cutover | Dry-run on synthetic then operator-approved data, import reports, parity, cutover. Depends on all, plus separate operator approval. |
 
 ## 15. Unresolved questions (operator/product decisions, not silently settled)
@@ -680,8 +1039,10 @@ belong to tasks 02–04 and 11 and require the SQLite implementation to exist.
    disagree? The importer preserves and reports all; policy is needed before
    setting a current revision.
 2. **(Q2)** Should manual text-only edits keep using `/api/transcript/{id}` after
-   cutover, or should the UI move to a structured revision editor first? §10
-   keeps current capability; the product choice is open.
+   cutover, or should the UI move to a structured revision editor first? §10.1
+   keeps current capability (TXT changes, timed data still served) but does **not**
+   endorse interpreting an edited plaintext as aligned with preserved timings.
+   Any change to that policy is blocked on this decision and must be announced.
 3. Supported maximum audio size and retention/backup period? Affects staging,
    artifact limits, and job-event retention.
 4. Which external storage roots and mappings exist in deployment? Source
@@ -695,11 +1056,21 @@ belong to tasks 02–04 and 11 and require the SQLite implementation to exist.
    task 11 validates a consistent DB + media/export snapshot and restore.
 8. WAL must be validated on the real local filesystem; NFS/SMB DB placement stays
    unsupported. Windows-safe publication and locking need CI/operator validation.
-9. How many superseded artifact generations are retained before cleanup, and is
-   that a per-job setting? §5 marks superseded artifacts `delete_pending` but a
-   retention count is a policy choice.
+9. **(Q9)** Retention policy for superseded artifact generations: how many, per
+   job or global, and who authorizes deletion. Until decided, §5.4 retains them
+   and promotion authorizes nothing — they are history, not garbage. Blocks
+   task 11's retention job and any UI that offers "delete old exports".
 10. Does deleting a recording have a UI surface, or is it operator-only? §4.4
     defines the protocol; exposure is undecided.
+11. **(Q11)** What operator action clears `cleanup_blocked` when worker liveness
+    cannot be proven (§9.5)? Needs an auditable assertion path; blocks task 05's
+    recovery path and task 11's drills.
+
+Blocking map for downstream work (re-checked against the final design): 02, 04,
+05, 06, 08 are unblocked by this document; 03 depends on 02; 07 on 04+06; 09 on
+05–08; 10 on 09; 11 on 02–10 plus Q9/Q11 for its retention and recovery
+procedures; 12 (cutover) additionally blocked on Q1, Q6, Q7 and operator
+approval. Q2 blocks only the *policy change* in §10.1, not the migration itself.
 
 ## 16. Cutover and rollback boundary
 
@@ -712,3 +1083,89 @@ explicit operator authority switch, and a retained legacy snapshot. Rollback
 after new SQLite writes requires an implemented export/reconciliation of those
 changes or restoration of the whole consistent snapshot; zero-loss rollback is
 not promised without that mechanism.
+
+## 17. Design walkthroughs (checks, not fault-injection evidence)
+
+Each walkthrough traces the shipped wording. They are **design reviews of the
+written contract**, executed against synthetic fixtures and temporary roots; they
+are not fault-injection results and prove no crash safety, durability, or
+migration correctness. Fault injection belongs to tasks 02–04/11 once code exists.
+
+**W1 — First successful transcription.** Pre-state: job `building_outputs`, run
+open (`ended_at_us NULL`), no revision, no artifacts, TXT/SRT/words/JSON all 404.
+Filesystem: worker renders TXT/SRT/JSON; `ArtifactService.prepare` allocates three
+`artifact_id`s, writes to `<root>/staging/<id>.tmp` with `O_EXCL`, `fsync`s,
+no-clobber moves to
+`<root>/jobs/<public_id>/<revision_id>/<kind>-<artifact_id>.<ext>`, hashes.
+Transaction owner: `Repository.finalize_success` (§3.5). Committed post-state: one
+revision (`origin='machine'`), segments+speakers, three `artifacts` rows
+`published` with `generation=1`, run `complete`+`ended_at_us`, job `complete`,
+`current_revision_id = current_run_id's revision = timed_revision_id`,
+`row_version+1`, `run_completed` event. Failure: any rollback leaves the job in
+`building_outputs`, run open, no rows → the same call is retryable; files remain
+as reported orphans. **Acceptance check: a legal path from `building_outputs` to
+`complete` exists and the old circular prerequisite is gone.**
+
+**W2 — Stale concurrent edit.** A and B both read current `R1`. A commits
+`R2` (§3.4 step 6 sets pointer, `row_version+1`). B's transaction compares
+`expected_current_revision_id=R1` against `R2` → `Conflict{stale_revision,
+current:R2}`; B's rows roll back; B's prepared files are orphans reported by §4.6.
+Post-state: exactly one new revision.
+
+**W3 — Plaintext save on a timed transcript, then words/SRT.** Pre-state:
+`current_revision_id = timed_revision_id = R1` (`has_timing=1`). Save: prepare a
+new TXT, `commit_revision` with `draft.origin='text_only_manual'`,
+`has_timing=0` → `current_revision_id=R2`, **`timed_revision_id` stays `R1`**
+(§3.6 rule 3). Committed post-state: TXT preview/download serve `R2`'s
+`text_body`; `/api/words`, `/json`, `/srt` resolve `R1` by §5.5 and return the
+**same payload as before the save** — asserted by the extended characterization
+test. No invention of alignment: `R1`'s timings are the structured source's, and
+the divergence is visible via `revision_id` in the payload. Failure: if the
+promotion commit fails, `current_revision_id` is still `R1` and the newly written
+TXT generation is an orphan — never served, never overwriting the old TXT.
+
+**W4 — Crash during queued cancellation.** Pre-state: job+run `queued`,
+`worker_pid NULL`, `cancel_requested` set (operator cancelled before pickup).
+Crash before commit → durable state still `cancel_requested`, still queued, no
+worker ever existed. Startup (§9.3 row 2) determines "no process to reap" and
+commits `canceled` with `ended_at_us`+`worker_stopped_at_us`; deletion is then
+authorized. If instead the queue picks it up after the restart policy re-enqueues
+it (Q5), the cancel flag is honored before launch. **Never** leaves the job
+stranded in `cancel_requested` and never deletes without the gate.
+
+**W5 — Crash during active cancellation with a surviving worker.** Pre-state:
+run `transcribing`, `worker_pid=4242` alive, cancel requested. The reaper
+terminates the process group, `waitpid`s, probes the recorded set. Crash mid-reap
+→ durable state `cancel_requested`, `worker_stopped_at_us NULL`. Startup sees an
+alive PID (or cannot prove death) → reaps and commits `interrupted`, or, if
+liveness is undeterminable, commits `interrupted` with `worker_stopped_at_us
+NULL` and `409 worker_unconfirmed` on deletion (§9.5). Deletion is refused in
+every branch until a confirmation exists, so nothing can unlink files a surviving
+child might recreate.
+
+**W6 — Partial artifact publication or failed DB commit.** Pre-state: `R1`
+selected with published TXT/SRT. Save publishes a new SRT+JSON generation; the
+third move fails, or the P3 commit fails. Durable post-state: `R1` and its
+artifacts untouched and still selected; the new files exist at unique paths with
+**no rows**. No metadata points at new bytes (§5.3), no `delete_pending` was set
+(finding 5), and the orphans are report-only (§5.4 category 3).
+
+**W7 — Selecting an older revision whose exports need regeneration.** Pre-state:
+`R1` (timed, published TXT/SRT/JSON), `R2` current (text-only), `R3` current,
+`R1`'s SRT row `missing` after an operator-side loss. Selecting `R1`:
+`ensure_exports` renders TXT/SRT/JSON from `R1`'s immutable segments (no audio
+needed), `prepare`s new unique paths, and calls `commit_revision` with
+`expected_current_revision_id=R3` → `current_revision_id=R1`,
+`timed_revision_id=R1` (has_timing=1). If retained rows still existed,
+`resolve_artifact` would have returned the highest `generation` deterministically
+(§5.5 ordering), so regeneration only happens for genuinely absent files.
+Concurrent writer → `Conflict{stale_revision}` and the new generation stays an
+orphan; nothing half-selected.
+
+### 17.1 What these checks do not establish
+
+No process was killed, no disk filled, no filesystem fault injected, no SQLite
+database created; `finalize_success`/`commit_revision` are declared only. Crash
+safety, migration correctness, filesystem durability, backup/restore and
+deployment regression-freedom remain **unvalidated** and are explicitly out of
+this task's claims.
