@@ -22,6 +22,7 @@ import json
 import os
 import sys
 import time
+from pathlib import Path
 
 
 def _write(result_file, status, payload, execution=None):
@@ -151,8 +152,18 @@ def probe_whisper_smoke(
         _tone_wav(audio_path)
 
     t0 = time.time()
+    # Same artifact policy as the production worker: a complete cached snapshot
+    # is loaded from disk instead of waiting on a Hub revision round-trip.
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from model_artifacts import plan_model_load
+
+    plan = plan_model_load(
+        model,
+        revision,
+        log=lambda message: print(f"[probe] {message}", file=sys.stderr, flush=True),
+    )
     load_kwargs = {}
-    if revision:
+    if plan.mode == "hub" and revision:
         import inspect
 
         if "revision" not in inspect.signature(WhisperModel.__init__).parameters:
@@ -162,7 +173,7 @@ def probe_whisper_smoke(
             )
         load_kwargs["revision"] = revision
     model_obj = WhisperModel(
-        model, device=backend, compute_type=requested_compute_type, **load_kwargs
+        plan.load_target(), device=backend, compute_type=requested_compute_type, **load_kwargs
     )
     # Report the type CTranslate2 actually resolved, when it is introspectable.
     exercised = getattr(getattr(model_obj, "model", None), "compute_type", None)
@@ -173,8 +184,8 @@ def probe_whisper_smoke(
         vad_filter=False,
     )
     segments = list(segments_gen)  # consuming the generator runs the decode
-    return {
-        "model": model,
+    result = {
+        "model": plan.source,
         "device": backend,
         "compute_type": exercised or requested_compute_type,
         "requested_compute_type": requested_compute_type,
@@ -184,6 +195,8 @@ def probe_whisper_smoke(
         "note": "Synthetic-tone fixture proves model load + decode execution; "
         "transcript quality is validated separately with a real interview.",
     }
+    result.update(plan.as_metadata())
+    return result
 
 
 def probe_pyannote_smoke(device: dict, hf_token: str, audio_path: str | None) -> dict:

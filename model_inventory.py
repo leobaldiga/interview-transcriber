@@ -27,11 +27,14 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional, Tuple
 
+from model_artifacts import (
+    REQUIRED_SNAPSHOT_FILES,
+    check_snapshot as _check_snapshot_files,
+    fallback_cache_path,
+    repo_dir_name as _repo_dir_name,
+    resolve_snapshot as _resolve_snapshot,
+)
 from model_registry import Catalogue, ModelEntry
-
-# Files the CTranslate2 loader needs inside a snapshot. tokenizer.json is
-# deliberately excluded: some converted repos ship vocabulary files instead.
-REQUIRED_SNAPSHOT_FILES: Tuple[str, ...] = ("model.bin", "config.json")
 
 CACHE_PROBE_TIMEOUT_S = 30.0
 
@@ -57,38 +60,6 @@ print(json.dumps(out))
 
 def _err(code: str, message: str) -> Dict[str, str]:
     return {"code": code, "message": message}
-
-
-def fallback_cache_path(env: Mapping[str, str]) -> Tuple[Optional[str], Optional[Dict[str, str]]]:
-    """Provisional HF cache path derived from the worker environment.
-
-    Mirrors huggingface_hub's documented precedence (``HF_HUB_CACHE`` ->
-    legacy ``HUGGINGFACE_HUB_CACHE`` -> ``$HF_HOME/hub`` -> XDG default ->
-    ``~/.cache/huggingface/hub``). Used only when the worker's
-    ``huggingface_hub`` cannot be imported; the caller labels the result
-    ``origin: "fallback"``.
-    """
-    def _env(name: str) -> Optional[str]:
-        value = env.get(name)
-        if value is None:
-            return None
-        value = str(value).strip()
-        return value or None
-
-    direct = _env("HF_HUB_CACHE")
-    if direct:
-        return direct, None
-    legacy = _env("HUGGINGFACE_HUB_CACHE")
-    if legacy:
-        return legacy, None
-    hf_home = _env("HF_HOME")
-    if hf_home:
-        return str(Path(hf_home) / "hub"), None
-    xdg = _env("XDG_CACHE_HOME")
-    if xdg:
-        return str(Path(xdg) / "huggingface" / "hub"), None
-    home = _env("HOME") or str(Path.home())
-    return str(Path(home) / ".cache" / "huggingface" / "hub"), None
 
 
 def probe_worker_cache(
@@ -169,78 +140,16 @@ def probe_worker_cache(
     }
 
 
-def _repo_dir_name(repo_id: str) -> str:
-    return "models--" + repo_id.replace("/", "--")
-
-
-def _resolve_snapshot(
-    repo_dir: Path, snapshots_dir: Path, revision: Optional[str]
-) -> Tuple[Optional[Path], Optional[str], Optional[Dict[str, str]]]:
-    """Resolve a catalogue ``revision`` to ``(snapshot_dir, commit, error)``.
-
-    Handles a commit hash, a symbolic ref (``main``, a tag, or a branch such as
-    ``pr/123``), and the unset case (the default ``main`` ref). A symbolic ref
-    lives at ``refs/<name>`` and holds the resolved commit hash. When the
-    revision cannot be resolved we return a machine-readable error and the
-    caller must report presence as unknown -- certifying an arbitrary complete
-    snapshot would disagree with what the loader actually requests.
-    """
-    name = (revision or "").strip() or "main"
-
-    # A symbolic ref wins: refs/<name> holds the resolved commit hash.
-    ref = repo_dir / "refs" / Path(*name.split("/"))
-    try:
-        if ref.is_file():
-            commit = ref.read_text(encoding="utf-8").strip()
-            if commit:
-                snapshot = snapshots_dir / commit
-                return (snapshot if snapshot.is_dir() else None), commit, None
-    except OSError as exc:
-        return None, None, _err(
-            "REVISION_UNREADABLE",
-            f"cannot read ref {name!r}: {type(exc).__name__}: {exc}",
-        )
-
-    # No symbolic ref. An explicit revision may itself be a commit hash that
-    # exists as a snapshot directory.
-    if revision:
-        snapshot = snapshots_dir / name
-        if snapshot.is_dir():
-            return snapshot, name, None
-        return None, None, _err(
-            "REVISION_UNRESOLVED",
-            f"revision {revision!r} does not resolve to a ref or snapshot",
-        )
-
-    # Unset revision and no usable refs/main: unknown, never an arbitrary
-    # complete snapshot elsewhere in the cache.
-    return None, None, _err(
-        "REVISION_UNRESOLVED",
-        "refs/main does not identify a usable snapshot; cannot determine which "
-        "revision the loader will request",
-    )
-
-
 def _check_snapshot(snapshot: Path) -> Tuple[bool, Optional[str]]:
     """Return ``(present, reason)`` for one snapshot directory.
 
-    Raises ``PermissionError``/``OSError`` when the snapshot cannot be
-    inspected at all -- that is an unknown, not a missing model.
+    Thin wrapper over the shared artifact rule so inventory and production
+    cannot drift; see :func:`model_artifacts.check_snapshot`. Raises
+    ``PermissionError``/``OSError`` when the snapshot cannot be inspected at
+    all -- that is an unknown, not a missing model.
     """
-    broken = False
-    missing = False
-    for name in REQUIRED_SNAPSHOT_FILES:
-        path = snapshot / name
-        if path.is_symlink() and not path.exists():
-            broken = True
-            continue
-        if not path.exists():
-            missing = True
-    if broken:
-        return False, "broken_symlink"
-    if missing:
-        return False, "incomplete_snapshot"
-    return True, None
+    present, reason, _missing = _check_snapshot_files(snapshot)
+    return present, reason
 
 
 def inspect_entry(

@@ -19,6 +19,8 @@ import tempfile
 import warnings
 from pathlib import Path
 
+from model_artifacts import plan_model_load
+
 warnings.filterwarnings("ignore")
 
 TARGET_CHUNK_S = 20.0
@@ -106,6 +108,8 @@ def _extract_chunk(audio_path: str, start: float, end: float, out_path: str):
 
 
 def _run_silero_vad(audio_path: str, min_silence_s: float, min_speech_s: float, speech_pad_s: float) -> list:
+    import time as _time
+
     import numpy as np
     import torch
 
@@ -118,12 +122,31 @@ def _run_silero_vad(audio_path: str, min_silence_s: float, min_speech_s: float, 
     audio_np = np.frombuffer(result.stdout, dtype=np.float32).copy()
     waveform = torch.from_numpy(audio_np)
 
+    # VAD is a separate network dependency from Whisper resolution: torch.hub
+    # clones/downloads snakers4/silero-vad on first use. Log the stage and the
+    # hub directory so a cache miss is visible instead of looking like a hang.
+    try:
+        hub_dir = torch.hub.get_dir()
+    except Exception:
+        hub_dir = None
+    print(
+        f"[whisper_worker] VAD: loading Silero VAD from torch.hub (snakers4/silero-vad, cache {hub_dir or 'unknown'}); "
+        "first use may use the network",
+        file=sys.stderr,
+        flush=True,
+    )
+    _t_vad = _time.time()
     model, utils = torch.hub.load(
         repo_or_dir="snakers4/silero-vad",
         model="silero_vad",
         force_reload=False,
         onnx=False,
         verbose=False,
+    )
+    print(
+        f"[whisper_worker] VAD: Silero VAD ready in {_time.time() - _t_vad:.1f}s",
+        file=sys.stderr,
+        flush=True,
     )
     (get_speech_timestamps, _, _, _, _) = utils
 
@@ -236,9 +259,27 @@ def main():
         if device in ("cuda", "cpu"):
             compute_type = _resolve_compute_type(compute_type, device)
 
-        print(f"[whisper_worker] Loading {model_size} on {device} ({compute_type})...", file=sys.stderr, flush=True)
+        def _stage(message: str) -> None:
+            print(f"[whisper_worker] {message}", file=sys.stderr, flush=True)
+
+        # Cache-first resolution, resolved in *this* process so the cache
+        # location and offline flag come from the interpreter that loads the
+        # model. A complete local snapshot must not wait on a Hub round-trip:
+        # WhisperModel(<repo id>) goes through snapshot_download(), which
+        # resolves the revision over HTTP before touching CTranslate2.
+        plan = plan_model_load(model_size, model_revision, log=_stage)
+        if plan.is_local:
+            _stage(
+                f"Artifact: local snapshot {plan.local_dir} (commit {plan.commit}, policy {plan.policy})"
+            )
+        else:
+            _stage(
+                f"Artifact: Hub resolution for {plan.source}@{plan.revision or 'main'} (policy {plan.policy})"
+            )
+
+        _stage(f"Loading {model_size} on {device} ({compute_type})...")
         _load_kwargs = {}
-        if model_revision:
+        if plan.mode == "hub" and model_revision:
             # Only request a revision the catalogue actually pins. If this
             # faster-whisper predates revision support, fail loudly rather than
             # silently loading a different snapshot than inventory inspected.
@@ -251,8 +292,13 @@ def main():
                     "'revision'"
                 )
             _load_kwargs["revision"] = model_revision
-        model = WhisperModel(model_size, device=device, compute_type=compute_type, **_load_kwargs)
-        print("[whisper_worker] Model loaded.", file=sys.stderr, flush=True)
+        _t_load = _time.time()
+        # Construction errors (CUDA OOM, unsupported compute type, invalid
+        # config, files removed after resolution) propagate as-is: they are not
+        # download triggers and are never retried against the Hub.
+        model = WhisperModel(plan.load_target(), device=device, compute_type=compute_type, **_load_kwargs)
+        _load_s = _time.time() - _t_load
+        _stage(f"Model loaded in {_load_s:.1f}s (policy {plan.policy}).")
 
         _temperatures = (temperature,) if temperature > 0 else 0
         chunks = _detect_and_merge_chunks(audio_path) if use_vad_preseg else None
@@ -388,6 +434,8 @@ def main():
             "elapsed_seconds": round(_time.time() - _t_start, 1),
             "segments": len(all_segments),
         }
+        execution.update(plan.as_metadata())
+        execution["load_seconds"] = round(_load_s, 1)
         print(f"[whisper_worker] Done. {len(all_segments)} segments, {info_dict['duration']:.1f}s audio, lang={info_dict['language']}", file=sys.stderr, flush=True)
 
         with open(result_file, "w", encoding="utf-8") as f:
