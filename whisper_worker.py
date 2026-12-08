@@ -201,6 +201,7 @@ def main():
     audio_path = args["audio_path"]
     language = args.get("language", None)
     model_size = args.get("model_size", "large-v3-turbo")
+    model_revision = args.get("model_revision") or None
     device = args.get("device", "cuda")
     compute_type = args.get("compute_type", "float16")
     beam_size = int(args.get("beam_size", 1))
@@ -236,7 +237,21 @@ def main():
             compute_type = _resolve_compute_type(compute_type, device)
 
         print(f"[whisper_worker] Loading {model_size} on {device} ({compute_type})...", file=sys.stderr, flush=True)
-        model = WhisperModel(model_size, device=device, compute_type=compute_type)
+        _load_kwargs = {}
+        if model_revision:
+            # Only request a revision the catalogue actually pins. If this
+            # faster-whisper predates revision support, fail loudly rather than
+            # silently loading a different snapshot than inventory inspected.
+            import inspect as _inspect
+
+            if "revision" not in _inspect.signature(WhisperModel.__init__).parameters:
+                raise RuntimeError(
+                    "MODEL_REVISION_UNSUPPORTED: pinned model revision "
+                    f"'{model_revision}' requires a faster-whisper that accepts "
+                    "'revision'"
+                )
+            _load_kwargs["revision"] = model_revision
+        model = WhisperModel(model_size, device=device, compute_type=compute_type, **_load_kwargs)
         print("[whisper_worker] Model loaded.", file=sys.stderr, flush=True)
 
         _temperatures = (temperature,) if temperature > 0 else 0

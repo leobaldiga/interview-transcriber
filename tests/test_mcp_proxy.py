@@ -68,10 +68,56 @@ class FakeClient:
         return FakeResponse({}, status_code=404)
 
 
+def _catalogue_payload(models=None, default="large-v3-turbo", config_error=None):
+    return {
+        "catalogue_version": 1,
+        "effective_default": default,
+        "configuration_error": config_error,
+        "inventory": {"status": "ok", "cache_path": "/cache", "inventory_error": None},
+        "models": models
+        if models is not None
+        else [
+            {
+                "id": "large-v3-turbo",
+                "label": "large-v3-turbo",
+                "engine": "whisper",
+                "aliases": ["turbo"],
+                "languages": ["multi"],
+                "language_hint": None,
+                "params": "809M",
+                "estimated_vram_gb": 2.0,
+                "speed_note": "~8x realtime",
+                "accuracy_note": "Near large-v3",
+                "note": "App default.",
+                "present": True,
+                "download_required": False,
+                "verified_usable": True,
+            },
+            {
+                "id": "small",
+                "label": "small",
+                "engine": "whisper",
+                "aliases": [],
+                "languages": ["multi"],
+                "language_hint": None,
+                "params": "244M",
+                "estimated_vram_gb": 1.0,
+                "speed_note": "~4x realtime",
+                "accuracy_note": "Drafts",
+                "note": "Light.",
+                "present": None,
+                "download_required": None,
+                "verified_usable": None,
+            },
+        ],
+    }
+
+
 @pytest.fixture()
 def fake_http(monkeypatch):
     FakeClient.requests = []
-    FakeClient.responses = {}
+    FakeClient.responses = {"/api/models": _catalogue_payload()}
+    mcp_proxy._MODEL_CACHE.clear()
     fake_module = types.SimpleNamespace(
         AsyncClient=FakeClient,
         Timeout=lambda *a, **k: None,
@@ -862,3 +908,133 @@ def test_search_transcripts_oversized_single_hit_is_explicit(tmp_path, monkeypat
     assert result["error"] == "hit_exceeds_response_limit"
     assert result["oversized_hit"] is True
     assert mcp_proxy._response_size(result) <= 1024
+
+
+# --- Model catalogue proxying (no static list in the proxy) -------------------
+
+
+def test_no_static_catalogue_is_embedded():
+    """The proxy must not ship its own model list; drift is the bug being fixed."""
+    assert not hasattr(mcp_proxy, "WHISPER_MODELS")
+    assert not hasattr(mcp_proxy, "_VALID_MODELS")
+
+
+def test_models_come_from_the_upstream_catalogue(fake_http):
+    out = run(mcp_proxy.list_whisper_models())
+    assert [m["model"] for m in out["models"]] == ["large-v3-turbo", "small"]
+    assert out["default"] == "large-v3-turbo"
+    assert out["stale"] is False
+    assert out["age_seconds"] == 0
+    assert any("/api/models" in r["url"] for r in fake_http.requests)
+
+
+def test_legacy_model_fields_keep_their_names_and_types(fake_http):
+    out = run(mcp_proxy.list_whisper_models())
+    first = out["models"][0]
+    for key in ("model", "params", "vram_gb", "speed", "accuracy", "note"):
+        assert key in first, key
+        assert isinstance(first[key], str), key
+    assert first["model"] == "large-v3-turbo"
+    assert first["params"] == "809M"
+    # Availability is additive, so old clients that ignore it still work.
+    assert first["present"] is True
+    assert first["download_required"] is False
+
+
+def test_unknown_inventory_stays_unknown_in_the_proxy(fake_http):
+    out = run(mcp_proxy.list_whisper_models())
+    small = [m for m in out["models"] if m["model"] == "small"][0]
+    assert small["present"] is None
+    assert small["download_required"] is None
+
+
+def test_effective_default_is_null_not_invented(fake_http):
+    fake_http.responses["/api/models"] = _catalogue_payload(
+        default=None,
+        config_error={"code": "UNKNOWN_MODEL", "message": "bad default"},
+    )
+    out = run(mcp_proxy.list_whisper_models())
+    assert out["default"] is None
+    assert out["configuration_error"]["code"] == "UNKNOWN_MODEL"
+
+
+def test_stale_cache_is_served_within_the_ttl(fake_http, monkeypatch):
+    run(mcp_proxy.list_whisper_models())  # populate the cache
+    del fake_http.responses["/api/models"]  # upstream now 404s... use a failure
+    fake_http.responses["/api/models"] = None
+
+    class Boom(FakeClient):
+        async def get(self, url):
+            raise RuntimeError("connection refused")
+
+    monkeypatch.setattr(mcp_proxy.httpx, "AsyncClient", Boom)
+    out = run(mcp_proxy.list_whisper_models())
+    assert out["stale"] is True
+    assert out["age_seconds"] >= 0
+    assert [m["model"] for m in out["models"]] == ["large-v3-turbo", "small"]
+
+
+def test_failed_refresh_does_not_reset_the_stale_clock(fake_http, monkeypatch):
+    run(mcp_proxy.list_whisper_models())
+    url = f"{mcp_proxy.TRANSCRIBER_URL}/api/models"
+    mcp_proxy._MODEL_CACHE[url]["fetched_at"] -= 100
+
+    class Boom(FakeClient):
+        async def get(self, url):
+            raise RuntimeError("connection refused")
+
+    monkeypatch.setattr(mcp_proxy.httpx, "AsyncClient", Boom)
+    first = run(mcp_proxy.list_whisper_models())
+    second = run(mcp_proxy.list_whisper_models())
+    assert first["age_seconds"] >= 100
+    assert second["age_seconds"] >= first["age_seconds"]
+
+
+def test_stale_cache_expires_after_300_seconds(fake_http, monkeypatch):
+    run(mcp_proxy.list_whisper_models())
+    url = f"{mcp_proxy.TRANSCRIBER_URL}/api/models"
+    mcp_proxy._MODEL_CACHE[url]["fetched_at"] -= 301
+
+    class Boom(FakeClient):
+        async def get(self, url):
+            raise RuntimeError("connection refused")
+
+    monkeypatch.setattr(mcp_proxy.httpx, "AsyncClient", Boom)
+    out = run(mcp_proxy.list_whisper_models())
+    assert out["error_code"] == "CATALOGUE_UNAVAILABLE"
+    assert out["models"] == []
+
+
+def test_404_reports_upgrade_immediately_and_never_serves_stale(fake_http):
+    run(mcp_proxy.list_whisper_models())  # cache is warm
+    fake_http.responses.pop("/api/models")  # FakeClient 404s unknown URLs
+    out = run(mcp_proxy.list_whisper_models())
+    assert out["error_code"] == "UPSTREAM_NEEDS_UPGRADE"
+    assert "upgrade" in out["error"].lower()
+    assert out["models"] == []
+
+
+def test_no_previous_success_and_upstream_down(fake_http, monkeypatch):
+    class Boom(FakeClient):
+        async def get(self, url):
+            raise RuntimeError("connection refused")
+
+    monkeypatch.setattr(mcp_proxy.httpx, "AsyncClient", Boom)
+    out = run(mcp_proxy.list_whisper_models())
+    assert out["error_code"] == "CATALOGUE_UNAVAILABLE"
+
+
+def test_alias_resolves_to_the_canonical_id(fake_http, tmp_path):
+    fake_http.responses["/api/vram"] = {"devices": []}
+    fake_http.responses["/api/transcribe"] = {"job_id": "job-alias"}
+    out = run(mcp_proxy.transcribe_audio(str(_audio_file(tmp_path)), "turbo"))
+    assert out["job_id"] == "job-alias"
+    post = [r for r in fake_http.requests if r["method"] == "POST"][0]
+    assert post["data"]["whisper_model"] == "large-v3-turbo"
+
+
+def test_unknown_model_is_rejected_with_catalogue_options(fake_http, tmp_path):
+    out = run(mcp_proxy.transcribe_audio(str(_audio_file(tmp_path)), "large-v9"))
+    assert "not in the supported list" in out["error"]
+    assert [m["model"] for m in out["supported_models"]] == ["large-v3-turbo", "small"]
+    assert not [r for r in fake_http.requests if r["method"] == "POST"]

@@ -21,3 +21,7 @@ os.environ["OUTPUTS_DIR"] = str(_TEST_ROOT / "outputs")
 os.environ["COMPUTE_SETTINGS_PATH"] = str(_TEST_ROOT / "config" / "compute.json")
 # Deterministic, non-secret token so app import never prompts/reads real files.
 os.environ.setdefault("HF_TOKEN", "test-token-for-suite")
+# The model default must come from the packaged catalogue, never from the
+# operator's shell, or the suite would assert against the host's configuration.
+os.environ.pop("WHISPER_MODEL", None)
+os.environ.pop("WHISPER_MODEL_SIZE", None)

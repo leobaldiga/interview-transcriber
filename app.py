@@ -31,6 +31,8 @@ from fastapi.templating import Jinja2Templates
 
 import compute_devices
 import compute_settings
+import model_inventory
+import model_registry
 import worker_runtime
 
 warnings.filterwarnings("ignore", message=".*MPEG_LAYER_III.*")
@@ -50,7 +52,86 @@ JOBS_INDEX_PATH = OUTPUT_DIR / "jobs.json"
 DEFAULT_GROUP = "Ungrouped"
 IS_WINDOWS = os.name == "nt"
 
-WHISPER_MODEL_SIZE = os.environ.get("WHISPER_MODEL", "large-v3-turbo").strip() or "large-v3-turbo"
+# --- Model catalogue -------------------------------------------------------
+# The transcriber is the sole runtime authority for model identity, on-disk
+# availability, and validation. config/models.json is the packaged catalogue;
+# model_registry resolves ids/aliases and the global default; model_inventory
+# inspects the cache the production worker actually uses.
+try:
+    MODEL_CATALOGUE = model_registry.load_catalogue()
+    MODEL_CATALOGUE_ERROR = None
+except model_registry.CatalogueError as _catalogue_exc:
+    MODEL_CATALOGUE = None
+    MODEL_CATALOGUE_ERROR = {"code": _catalogue_exc.code, "message": _catalogue_exc.message}
+    print(f"[ERROR] model catalogue unusable: {_catalogue_exc.code}: {_catalogue_exc.message}")
+
+# WHISPER_MODEL is the operator's configured default; WHISPER_MODEL_SIZE is the
+# legacy name and is still honoured so existing deployments keep working.
+WHISPER_MODEL_SIZE = (
+    os.environ.get("WHISPER_MODEL", "").strip()
+    or os.environ.get("WHISPER_MODEL_SIZE", "").strip()
+)
+
+if MODEL_CATALOGUE is not None:
+    MODEL_DEFAULT_ENTRY, MODEL_CONFIG_ERROR = model_registry.resolve_effective_default(
+        MODEL_CATALOGUE, WHISPER_MODEL_SIZE
+    )
+else:
+    MODEL_DEFAULT_ENTRY, MODEL_CONFIG_ERROR = None, MODEL_CATALOGUE_ERROR
+if MODEL_CONFIG_ERROR:
+    print(f"[WARN] {MODEL_CONFIG_ERROR['code']}: {MODEL_CONFIG_ERROR['message']}")
+elif MODEL_DEFAULT_ENTRY is not None:
+    print(f"[INFO] effective default model: {MODEL_DEFAULT_ENTRY.id}")
+
+# Session-only smoke-test results, keyed by (model id, revision, worker
+# interpreter, device, compute type). Never persisted; never False.
+_model_verification: dict = {}
+_model_verification_lock = threading.Lock()
+
+
+def resolve_effective_language(model_id: Optional[str], language: Optional[str]) -> Optional[str]:
+    """Language a job runs with.
+
+    An explicit choice always wins ('auto'/blank/None means not chosen). When no
+    language was chosen, a catalogue ``language_hint`` applies -- looked up from
+    model metadata, never from a hard-coded model list or a name substring.
+    """
+    lang = None if language in ("auto", "", None) else language
+    if lang is None and MODEL_CATALOGUE is not None and model_id:
+        entry = MODEL_CATALOGUE.resolve(model_id)
+        if entry is not None and entry.language_hint:
+            lang = entry.language_hint
+    return lang
+
+
+def model_load_target(model_id: Optional[str]):
+    """Repository and revision the loader must request for a public model id.
+
+    Inventory inspects one snapshot; production decoding and the smoke probe
+    must load that same snapshot. Resolving the catalogue's ``source`` and
+    ``revision`` here keeps all three from disagreeing, and an alias resolves
+    to its canonical entry's metadata.
+    """
+    if MODEL_CATALOGUE is None or not model_id:
+        return None, None
+    entry = MODEL_CATALOGUE.resolve(model_id)
+    if entry is None:
+        return None, None
+    return entry.source, entry.revision
+
+# Transcription defaults owned here so the UI, the form defaults, and the
+# submitted values cannot drift apart.
+DEFAULT_ADV = {
+    "beam_size": 1,
+    "temperature": 0.0,
+    "chunk_length": 20,
+    "no_speech_threshold": 0.6,
+    "condition_on_prev": False,
+    "min_turn_duration": 1.2,
+    "min_silence": 0.7,
+    "min_cluster_size": 35,
+    "min_word_count": 3,
+}
 
 # Compute settings store — persistent processing-device selection (see
 # compute_settings.py). Loaded lazily; a missing file means "unconfigured".
@@ -349,6 +430,9 @@ def transcribe_audio(audio_path: str, language: str = "en", job_id: Optional[str
     device = snapshot["transcription"]["backend"]
     requested_compute_type = snapshot["transcription"].get("requested_compute_type", "auto")
 
+    _effective_model = model_size or WHISPER_MODEL_SIZE
+    _load_source, _load_revision = model_load_target(_effective_model)
+
     with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False, encoding="utf-8") as f:
         args_file = f.name
         _adv = adv or {}
@@ -356,7 +440,8 @@ def transcribe_audio(audio_path: str, language: str = "en", job_id: Optional[str
             {
                 "audio_path": audio_path,
                 "language": language,
-                "model_size": model_size or WHISPER_MODEL_SIZE,
+                "model_size": _load_source or _effective_model,
+                "model_revision": _load_revision,
                 "device": device,
                 "compute_type": requested_compute_type,
                 "beam_size": _adv.get("beam_size", 1),
@@ -948,15 +1033,12 @@ async def _process_job_inner(job_id: str, audio_path: str, language: str, num_sp
         _save_jobs_index()
 
         loop = asyncio.get_event_loop()
-        _model = job.get("whisper_model") or WHISPER_MODEL_SIZE
-        _th_models = {
-            "Vinxscribe/biodatlab-whisper-th-large-v3-faster",
-            "nectec/Pathumma-whisper-th-large-v3",
-            "nectec/Pathumma-whisper-th-medium",
-        }
-        _lang = None if language in ("auto", "", None) else language
-        if _model in _th_models and _lang is None:
-            _lang = "th"
+        _model = job.get("whisper_model") or (
+            MODEL_DEFAULT_ENTRY.id if MODEL_DEFAULT_ENTRY is not None else None
+        )
+        # Language fallback comes from catalogue metadata, not a hard-coded
+        # model list: a language_hint applies only when no language was chosen.
+        _lang = resolve_effective_language(_model, language)
 
         _secondary = job.get("secondary_language", "").strip()
         if _secondary and _secondary != _lang:
@@ -1057,6 +1139,163 @@ async def favicon():
 @app.get("/", response_class=HTMLResponse)
 async def index(request: Request):
     return templates.TemplateResponse(request, "index.html")
+
+
+def _whisper_inventory_context():
+    """Worker interpreter + env used to inspect the model cache.
+
+    Catalogue-only work never reaches this helper: it resolves a worker
+    interpreter, which is exactly what inventory and prefetch need and what
+    catalogue listing must not require.
+    """
+    try:
+        py_exe = worker_runtime.resolve_worker_python(worker_runtime.ROLE_WHISPER)
+    except worker_runtime.WorkerRuntimeError as e:
+        return None, None, {"code": e.code, "message": e.message}
+    env = worker_runtime.build_worker_env(py_exe, {"backend": "cpu"})
+    return py_exe, env, None
+
+
+def _verification_key(model_id: str, commit, py_exe, device_ref, compute_type):
+    """Identity of one smoke-test configuration.
+
+    A pass is only meaningful for the exact model snapshot commit, worker
+    interpreter, device, and compute type that produced it. ``commit`` is the
+    resolved snapshot hash from inventory (or None when it could not be
+    established); a different snapshot or compute configuration must not match.
+    """
+    if isinstance(device_ref, dict):
+        device_key = device_ref.get("id") or device_ref.get("backend") or "cpu"
+    else:
+        device_key = "cpu"
+    return (
+        model_id,
+        commit or "",
+        str(py_exe) if py_exe else "",
+        str(device_key),
+        compute_type or "",
+    )
+
+
+def _entry_resolved_commit(entry, py_exe, env):
+    """The snapshot commit inventory certifies for ``entry`` under this worker.
+
+    Returns None when the commit cannot be established -- in that case the
+    smoke pass is never displayed as ``verified_usable`` because a pass cannot
+    be tied to the snapshot the loader will actually use.
+    """
+    probe = model_inventory.probe_worker_cache(py_exe, env or {})
+    cache_path = probe.get("cache_path")
+    if not cache_path:
+        return None
+    return model_inventory.inspect_entry(entry, cache_path).get("resolved_commit")
+
+
+def _record_model_verification(
+    model_id: str, commit, py_exe, device_ref, compute_type, result: dict
+) -> None:
+    """Record a smoke-test outcome. A failure clears any previous pass."""
+    key = _verification_key(model_id, commit, py_exe, device_ref, compute_type)
+    ok = isinstance(result, dict) and result.get("status") == "ok"
+    record = {
+        "status": "passed" if ok else "failed",
+        "error": None if ok else (result.get("message") if isinstance(result, dict) else "probe failed"),
+        "tested_compute_type": (result.get("result") or {}).get("compute_type")
+        if isinstance(result, dict)
+        else None,
+        "at": datetime.now().isoformat(),
+    }
+    with _model_verification_lock:
+        _model_verification[key] = record
+
+
+def _verification_for(model_id: str, commit, py_exe, device_ref, compute_type) -> Optional[dict]:
+    key = _verification_key(model_id, commit, py_exe, device_ref, compute_type)
+    with _model_verification_lock:
+        return _model_verification.get(key)
+
+
+@app.get("/api/models")
+def list_models():
+    """The single source of truth for model identity and availability.
+
+    Declared synchronous so Starlette runs it in its threadpool: the inventory
+    performs blocking subprocess/filesystem work that must not stall the event
+    loop (other requests stay responsive while the cache is inspected).
+
+    Always returns the full catalogue with HTTP 200, even when no worker
+    environment exists -- availability is then reported as unknown, never as
+    "download required".
+    """
+    if MODEL_CATALOGUE is None:
+        return {
+            "catalogue_version": None,
+            "effective_default": None,
+            "configuration_error": MODEL_CATALOGUE_ERROR,
+            "inventory": {
+                "status": "unavailable",
+                "cache_path": None,
+                "cache_path_origin": None,
+                "worker_python": None,
+                "inventory_error": MODEL_CATALOGUE_ERROR,
+                "models": {},
+            },
+            "models": [],
+            "defaults": DEFAULT_ADV,
+        }
+
+    py_exe, env, worker_error = _whisper_inventory_context()
+    inventory = model_inventory.inspect_catalogue(MODEL_CATALOGUE, py_exe, env, worker_error)
+
+    device_ref = {"backend": "cpu"}
+    requested_compute_type = "auto"
+    try:
+        settings = _compute_store.load()
+        available = compute_devices.available_cuda_ids()
+        device_ref = compute_settings.resolve_settings_device(settings, available)
+        snapshot = compute_settings.build_job_snapshot(settings, available)
+        requested_compute_type = snapshot["transcription"].get("requested_compute_type", "auto")
+    except (compute_settings.ComputeSettingsError, compute_devices.DeviceDiscoveryError):
+        pass
+
+    models = []
+    for entry in MODEL_CATALOGUE.models:
+        item = entry.to_public_dict()
+        inv = inventory["models"].get(entry.id, {})
+        item.update(
+            {
+                "catalogued": True,
+                "present": inv.get("present"),
+                "reason": inv.get("reason"),
+                "inventory_error": inv.get("inventory_error"),
+                "download_required": inv.get("download_required"),
+                "resolved_source": inv.get("resolved_source"),
+                "resolved_commit": inv.get("resolved_commit"),
+            }
+        )
+        commit = inv.get("resolved_commit")
+        verification = _verification_for(
+            entry.id, commit, py_exe, device_ref, requested_compute_type
+        )
+        # A pass only counts when it is tied to a resolved snapshot under the
+        # current production compute configuration.
+        passed = bool(verification and verification.get("status") == "passed" and commit)
+        item["verified_usable"] = True if passed else None
+        item["last_test_status"] = verification.get("status") if verification else None
+        item["last_test_error"] = verification.get("error") if verification else None
+        item["tested_compute_type"] = (
+            verification.get("tested_compute_type") if verification else None
+        )
+        models.append(item)
+
+    return {
+        "catalogue_version": MODEL_CATALOGUE.schema_version,
+        "effective_default": MODEL_DEFAULT_ENTRY.id if MODEL_DEFAULT_ENTRY is not None else None,
+        "configuration_error": MODEL_CONFIG_ERROR,
+        "inventory": inventory,
+        "models": models,
+        "defaults": DEFAULT_ADV,
+    }
 
 
 @app.get("/api/status")
@@ -1240,6 +1479,20 @@ def _launch_probe(py_exe: Path, env: dict, probe_args: dict) -> dict:
 def _run_compute_test_blocking(test_id: str, device_ref: dict, include_smoke: bool) -> dict:
     """Sequential probe suite for one device. Must run under _gpu_work_lock."""
     results: dict = {"device": device_ref, "started_at": datetime.now().isoformat()}
+    # The compute type the smoke probe exercises must be the production one, so
+    # a pass is keyed to exactly the configuration production will use.
+    requested_compute_type = "auto"
+    try:
+        _settings = _compute_store.load()
+        _snapshot = compute_settings.build_job_snapshot(
+            _settings, compute_devices.available_cuda_ids()
+        )
+        requested_compute_type = _snapshot["transcription"].get("requested_compute_type", "auto")
+    except (
+        compute_settings.ComputeSettingsError,
+        compute_devices.DeviceDiscoveryError,
+    ):
+        pass
     for role in (worker_runtime.ROLE_WHISPER, worker_runtime.ROLE_PYANNOTE):
         try:
             py_exe = worker_runtime.resolve_worker_python(role)
@@ -1255,7 +1508,30 @@ def _run_compute_test_blocking(test_id: str, device_ref: dict, include_smoke: bo
             smoke_args = {"role": role, "device": device_ref, "mode": mode}
             if role == worker_runtime.ROLE_PYANNOTE:
                 smoke_args["hf_token"] = HF_TOKEN
+            else:
+                # The production smoke probe must load exactly what production
+                # loads: the catalogue's source repository and revision for the
+                # effective default, with the same compute type production uses.
+                smoke_entry = MODEL_DEFAULT_ENTRY
+                if smoke_entry is not None:
+                    smoke_args["model"] = smoke_entry.source
+                    if smoke_entry.revision:
+                        smoke_args["model_revision"] = smoke_entry.revision
+                    smoke_args["compute_type"] = requested_compute_type
             results[role]["smoke"] = _launch_probe(py_exe, env, smoke_args)
+            if role == worker_runtime.ROLE_WHISPER and MODEL_DEFAULT_ENTRY is not None:
+                # Tie the pass to the snapshot the loader will really use and the
+                # exact compute type exercised, so a different snapshot or
+                # configuration cannot inherit it.
+                commit = _entry_resolved_commit(MODEL_DEFAULT_ENTRY, py_exe, env)
+                _record_model_verification(
+                    MODEL_DEFAULT_ENTRY.id,
+                    commit,
+                    py_exe,
+                    device_ref,
+                    requested_compute_type,
+                    results[role]["smoke"],
+                )
     results["completed_at"] = datetime.now().isoformat()
 
     def _ok(step):
@@ -1343,17 +1619,17 @@ async def start_transcription(
     num_speakers: Optional[int] = Form(None),
     group: str = Form(DEFAULT_GROUP),
     whisper_model: str = Form(""),
-    adv_beam_size: int = Form(1),
-    adv_temperature: float = Form(0.0),
-    adv_chunk_length: int = Form(20),
-    adv_no_speech_threshold: float = Form(0.6),
+    adv_beam_size: int = Form(DEFAULT_ADV["beam_size"]),
+    adv_temperature: float = Form(DEFAULT_ADV["temperature"]),
+    adv_chunk_length: int = Form(DEFAULT_ADV["chunk_length"]),
+    adv_no_speech_threshold: float = Form(DEFAULT_ADV["no_speech_threshold"]),
     adv_hotwords: str = Form(""),
-    adv_condition_on_prev: bool = Form(False),
+    adv_condition_on_prev: bool = Form(DEFAULT_ADV["condition_on_prev"]),
     adv_diarization_preset: str = Form(""),
-    adv_min_turn_duration: float = Form(1.2),
-    adv_min_silence: float = Form(0.7),
-    adv_min_cluster_size: int = Form(35),
-    adv_min_word_count: int = Form(3),
+    adv_min_turn_duration: float = Form(DEFAULT_ADV["min_turn_duration"]),
+    adv_min_silence: float = Form(DEFAULT_ADV["min_silence"]),
+    adv_min_cluster_size: int = Form(DEFAULT_ADV["min_cluster_size"]),
+    adv_min_word_count: int = Form(DEFAULT_ADV["min_word_count"]),
     transcription_device: str = Form(""),
     diarization_device: str = Form(""),
     whisper_compute_type: str = Form(""),
@@ -1384,6 +1660,19 @@ async def start_transcription(
         raise HTTPException(400, f"{e.code}: {e.message}")
     except compute_devices.DeviceDiscoveryError as e:
         raise HTTPException(503, f"DEVICE_DISCOVERY_FAILED: {e.message}")
+
+    # Model selection is validated here, before anything is queued. An explicit
+    # selection is resolved against the catalogue even when the configured
+    # default is invalid; an omitted selection uses the effective default.
+    if MODEL_CATALOGUE is None:
+        selected_model, model_error = None, MODEL_CATALOGUE_ERROR
+    else:
+        selected_model, model_error = model_registry.resolve_selection(
+            MODEL_CATALOGUE, whisper_model, MODEL_DEFAULT_ENTRY, MODEL_CONFIG_ERROR
+        )
+    if selected_model is None:
+        raise HTTPException(400, f"{model_error['code']}: {model_error['message']}")
+    whisper_model = selected_model.id
 
     job_id = str(uuid.uuid4())[:8]
     upload_path = UPLOAD_DIR / f"{job_id}_{Path(file.filename).name}"
@@ -1420,7 +1709,7 @@ async def start_transcription(
         "num_speakers": None,
         "files": {},
         "error": None,
-        "whisper_model": whisper_model.strip(),
+        "whisper_model": whisper_model,
         "audio_path": _to_rel_path(upload_path),
         "compute": compute_snapshot,
         "adv": {
@@ -1447,7 +1736,7 @@ async def start_transcription(
         jobs[job_id]["step"] = f"Queued — position {queue_pos} of {queue_pos}"
 
     print(f"[INFO] Job {job_id} enqueued (pos {queue_pos}): model={whisper_model!r} language={language!r}")
-    _job_queue.put_nowait((job_id, _to_rel_path(upload_path), language, num_speakers, whisper_model.strip()))
+    _job_queue.put_nowait((job_id, _to_rel_path(upload_path), language, num_speakers, whisper_model))
     _update_queue_steps()
     return {"job_id": job_id}
 

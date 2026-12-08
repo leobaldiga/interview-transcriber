@@ -128,7 +128,179 @@ window.eval(appJs);
 
 const $ = (id) => window.document.getElementById(id);
 
+// A second, isolated DOM where the server reports no usable default. This is
+// the invalid-WHISPER_MODEL path: the service stays up, the catalogue is
+// served, but nothing may be silently selected or submitted.
+async function checkNullDefaultScenario() {
+  console.log("\n-- null effective_default (invalid configured default) --");
+  const dom2 = new JSDOM(html, {
+    url: BASE + "/",
+    runScripts: "outside-only",
+    pretendToBeVisual: true,
+  });
+  const w2 = dom2.window;
+  const payload = {
+    catalogue_version: 1,
+    effective_default: null,
+    configuration_error: { code: "UNKNOWN_MODEL", message: "WHISPER_MODEL='large-v9' is not in the model catalogue" },
+    inventory: { status: "unavailable", inventory_error: { code: "WORKER_NOT_CONFIGURED", message: "no worker" } },
+    models: [
+      { id: "large-v3-turbo", label: "large-v3-turbo", present: null, download_required: null, aliases: [] },
+      { id: "small", label: "small", present: null, download_required: null, aliases: [] },
+    ],
+    defaults: {
+      beam_size: 1, temperature: 0.0, chunk_length: 20, no_speech_threshold: 0.6,
+      condition_on_prev: false, min_turn_duration: 1.2, min_silence: 0.7,
+      min_cluster_size: 35, min_word_count: 3,
+    },
+  };
+  // Only /api/models is answered; every other call fails so the page cannot
+  // accidentally depend on the live server in this scenario.
+  w2.fetch = async (url) => {
+    if (url === "/api/models") {
+      return { ok: true, status: 200, json: async () => payload, text: async () => JSON.stringify(payload) };
+    }
+    return { ok: false, status: 500, json: async () => ({}), text: async () => "" };
+  };
+  const xhr2 = [];
+  w2.XMLHttpRequest = class {
+    constructor() { this.upload = { addEventListener() {} }; this._listeners = {}; }
+    open(m, u) { this._method = m; this._url = u; }
+    addEventListener(ev, fn) { this._listeners[ev] = fn; }
+    send(fd) { xhr2.push({ url: this._url, formData: fd }); }
+  };
+  w2.EventSource = class { constructor() {} close() {} addEventListener() {} };
+  dom2.virtualConsole.on("jsdomError", () => {});
+
+  w2.eval(appJs);
+  const $2 = (id) => w2.document.getElementById(id);
+
+  await wait(
+    () => $2("whisperModel") && !$2("whisperModel").disabled && $2("whisperModel").options.length > 1,
+    15000,
+    "null-default catalogue load"
+  );
+  const sel = $2("whisperModel");
+  check("no model is silently selected when effective_default is null",
+    sel.value === "", `value='${sel.value}'`);
+  check("a placeholder option is offered instead",
+    [...sel.options].some((o) => o.value === "" && /Select a model/.test(o.textContent)),
+    [...sel.options].map((o) => `${o.value}:${o.textContent}`).join(" | "));
+  check("configuration error is surfaced to the user",
+    /invalid/i.test($2("modelStatus").textContent), $2("modelStatus").textContent);
+
+  const file2 = new w2.File([new Uint8Array(8)], "x.mp3", { type: "audio/mpeg" });
+  Object.defineProperty($2("fileInput"), "files", { value: [file2], configurable: true });
+  $2("fileInput").dispatchEvent(new w2.Event("change", { bubbles: true }));
+  await wait(() => $2("fileName").textContent.length > 0, 5000, "file selected (null default)");
+  $2("btnTranscribe").click();
+  await new Promise((r) => setTimeout(r, 300));
+  check("submission is blocked while no model is selected", xhr2.length === 0,
+    `${xhr2.length} request(s)`);
+
+  // An explicit valid pick unblocks submission.
+  sel.value = "small";
+  $2("btnTranscribe").click();
+  await wait(() => xhr2.length > 0, 5000, "explicit selection submission");
+  check("explicit valid selection submits the chosen id",
+    xhr2[0] && xhr2[0].formData.get("whisper_model") === "small",
+    String(xhr2[0] && xhr2[0].formData.get("whisper_model")));
+  dom2.window.close();
+}
+
+async function checkIndependentInit() {
+  console.log("\n-- init is not gated on the model catalogue (finding #6) --");
+  const dom3 = new JSDOM(html, {
+    url: BASE + "/",
+    runScripts: "outside-only",
+    pretendToBeVisual: true,
+  });
+  const w3 = dom3.window;
+  const requested = [];
+  let modelsResolve;
+  const modelsPending = new Promise((res) => { modelsResolve = res; });
+  const jsonResponse = (obj) => ({
+    ok: true, status: 200, json: async () => obj, text: async () => JSON.stringify(obj),
+  });
+  const modelsPayload = {
+    catalogue_version: 1,
+    effective_default: "small",
+    configuration_error: null,
+    inventory: { status: "ok" },
+    models: [{ id: "small", label: "small", present: true, aliases: [] }],
+    defaults: {
+      beam_size: 1, temperature: 0.0, chunk_length: 20, no_speech_threshold: 0.6,
+      condition_on_prev: false, min_turn_duration: 1.2, min_silence: 0.7,
+      min_cluster_size: 35, min_word_count: 3,
+    },
+  };
+  // /api/models hangs until we release it; every other endpoint answers at once.
+  w3.fetch = (url) => {
+    requested.push(url);
+    if (url === "/api/models") return modelsPending.then(() => jsonResponse(modelsPayload));
+    if (url === "/api/status") return Promise.resolve(jsonResponse({}));
+    if (url === "/api/groups") return Promise.resolve(jsonResponse([]));
+    if (url === "/api/jobs") return Promise.resolve(jsonResponse([]));
+    return Promise.resolve(jsonResponse({}));
+  };
+  w3.XMLHttpRequest = class {
+    constructor() { this.upload = { addEventListener() {} }; }
+    open() {}
+    addEventListener() {}
+    send() {}
+  };
+  w3.EventSource = class { constructor() {} close() {} addEventListener() {} };
+  dom3.virtualConsole.on("jsdomError", () => {});
+
+  let released = false;
+  modelsResolve = ((orig) => () => { released = true; orig(); })(modelsResolve);
+
+  w3.eval(appJs);
+  // Let the independent (non-model) requests fire while /api/models is pending.
+  await new Promise((r) => setTimeout(r, 200));
+  check("status/groups/jobs initialize before the model catalogue resolves",
+    !released &&
+      requested.includes("/api/status") &&
+      requested.includes("/api/groups") &&
+      requested.includes("/api/jobs"),
+    requested.join(","));
+
+  modelsResolve();
+  await new Promise((r) => setTimeout(r, 100));
+  dom3.window.close();
+}
+
 async function main() {
+  // --- 0. Model selector is driven by GET /api/models ---
+  const modelSelect = $("whisperModel");
+  await wait(
+    () => modelSelect && !modelSelect.disabled && modelSelect.options.length > 1,
+    15000,
+    "model selector population"
+  );
+  const catalogue = await (await realFetch("/api/models")).json();
+  const catalogueIds = catalogue.models.map((m) => m.id);
+  const optionIds = [...modelSelect.options].map((o) => o.value).filter(Boolean);
+  check("model select lists exactly the catalogue ids",
+    JSON.stringify(optionIds) === JSON.stringify(catalogueIds),
+    `ui=${optionIds.join(",")} api=${catalogueIds.join(",")}`);
+  check("model select is enabled after the catalogue loads", modelSelect.disabled === false);
+  check("effective default is selected",
+    modelSelect.value === catalogue.effective_default,
+    `value='${modelSelect.value}' default='${catalogue.effective_default}'`);
+  check("availability suffix reflects unknown inventory",
+    catalogue.models.every((m) => m.present !== null) ||
+      [...modelSelect.options].some((o) => /availability unknown/.test(o.textContent)),
+    [...modelSelect.options].map((o) => o.textContent).join(" | "));
+
+  // Displayed == initialized == submitted for the numeric defaults.
+  check("chunk length input initialized from the API default",
+    $("advChunkLength").value === String(catalogue.defaults.chunk_length),
+    `input='${$("advChunkLength").value}' api='${catalogue.defaults.chunk_length}'`);
+  check("min cluster size input initialized from the API default",
+    $("advMinClusterSize").value === String(catalogue.defaults.min_cluster_size),
+    `input='${$("advMinClusterSize").value}' api='${catalogue.defaults.min_cluster_size}'`);
+
   // --- 1. Device selectors populate from the real /api/compute/devices ---
   const trans = $("computeTranscriptionDevice");
   const diar = $("computeDiarizationDevice");
@@ -214,6 +386,9 @@ async function main() {
   check("submission FormData built for /api/transcribe", Boolean(submission));
   const sentDevice = submission && submission.formData.get("transcription_device");
   check("per-job transcription override included in submission", sentDevice === GPU_3060, String(sentDevice));
+  const sentModel = submission && submission.formData.get("whisper_model");
+  check("submitted model equals the selected catalogue id",
+    sentModel === modelSelect.value, `sent='${sentModel}' selected='${modelSelect.value}'`);
   check("diarization override empty when unset (saved default applies)",
     submission && !submission.formData.get("diarization_device"));
 
@@ -251,6 +426,12 @@ async function main() {
   );
   check("CPU selection shows 'CPU selected — no GPU VRAM'",
     /CPU selected/.test($("vramLabel").textContent), $("vramLabel").textContent);
+
+  // --- 7. Null effective_default: nothing selected, submission blocked ---
+  await checkNullDefaultScenario();
+
+  // --- 8. Page init is not gated on the model catalogue ---
+  await checkIndependentInit();
 
   // --- report ---
   if (failures.length) {

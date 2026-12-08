@@ -41,6 +41,10 @@
   let activeGroup = 'All Jobs'; // 'All Jobs' or a group name
   let pollTimer = null;
   let currentModalDownloadUrl = null;
+  // Populated from GET /api/models. Null until the catalogue has loaded, which
+  // is also what blocks submission: no model list means no valid selection.
+  let MODEL_DEFAULTS = null;
+  let modelCatalogueLoaded = false;
 
   // --- Utility ---
   function formatBytes(bytes) {
@@ -451,6 +455,10 @@
 
   async function startTranscription() {
     if (!selectedFile) return;
+    if (!modelCatalogueLoaded) {
+      setModelStatus('The model list has not loaded yet. Reload the page and try again.', true);
+      return;
+    }
 
     const formData = new FormData();
     formData.append('file', selectedFile);
@@ -466,9 +474,14 @@
     formData.append('group', selectedGroup);
 
     const whisperModelSelect = document.getElementById('whisperModel');
-    if (whisperModelSelect && whisperModelSelect.value) {
-      formData.append('whisper_model', whisperModelSelect.value);
+    const chosenModel = whisperModelSelect ? whisperModelSelect.value : '';
+    if (!chosenModel) {
+      // The catalogue is authoritative: if it offered no usable default and the
+      // user picked nothing, refuse rather than guessing a model id.
+      setModelStatus('Select a Whisper model before transcribing.', true);
+      return;
     }
+    formData.append('whisper_model', chosenModel);
 
     // Secondary language
     const secondaryLang = document.getElementById('secondaryLanguage');
@@ -476,27 +489,21 @@
       formData.append('secondary_language', secondaryLang.value);
     }
 
-    // Auto-select language when a language-specific model is chosen
-    if (whisperModelSelect && languageSelect) {
-      const m = whisperModelSelect.value;
-      if ((m.includes('-th-') || m.includes('/whisper-th')) && languageSelect.value === 'auto') {
-        formData.set('language', 'th');
-      }
-    }
-
-    // Advanced settings
+    // Advanced settings. Fallbacks mirror the server's DEFAULT_ADV so the
+    // displayed, initialized, and submitted values cannot disagree.
     const adv = (id, fallback) => { const el = document.getElementById(id); return el ? el.value : fallback; };
     const advCb = (id) => { const el = document.getElementById(id); return el ? el.checked : false; };
-    formData.append('adv_beam_size',           adv('advBeamSize', '1'));
-    formData.append('adv_temperature',          adv('advTemperature', '0'));
-    formData.append('adv_chunk_length',         adv('advChunkLength', '30'));
-    formData.append('adv_no_speech_threshold',  adv('advNoSpeechThreshold', '0.6'));
+    const d = MODEL_DEFAULTS || {};
+    formData.append('adv_beam_size',           adv('advBeamSize', String(d.beam_size ?? 1)));
+    formData.append('adv_temperature',          adv('advTemperature', String(d.temperature ?? 0)));
+    formData.append('adv_chunk_length',         adv('advChunkLength', String(d.chunk_length ?? 20)));
+    formData.append('adv_no_speech_threshold',  adv('advNoSpeechThreshold', String(d.no_speech_threshold ?? 0.6)));
     formData.append('adv_hotwords',             adv('advHotwords', ''));
     formData.append('adv_condition_on_prev',    advCb('advConditionOnPrev'));
-    formData.append('adv_min_turn_duration',    adv('advMinTurnDuration', '1.5'));
-    formData.append('adv_min_silence',          adv('advMinSilence', '0.5'));
-    formData.append('adv_min_cluster_size',     adv('advMinClusterSize', '75'));
-    formData.append('adv_min_word_count',       adv('advMinWordCount', '4'));
+    formData.append('adv_min_turn_duration',    adv('advMinTurnDuration', String(d.min_turn_duration ?? 1.2)));
+    formData.append('adv_min_silence',          adv('advMinSilence', String(d.min_silence ?? 0.7)));
+    formData.append('adv_min_cluster_size',     adv('advMinClusterSize', String(d.min_cluster_size ?? 35)));
+    formData.append('adv_min_word_count',       adv('advMinWordCount', String(d.min_word_count ?? 3)));
     formData.append('adv_diarization_preset',   adv('advDiarizationPreset', 'interview'));
 
     // Per-job device overrides (empty = saved default)
@@ -1205,8 +1212,129 @@
     }
   }
 
+  // --- Model catalogue -----------------------------------------------------
+  // The backend owns model identity, availability, and defaults. The browser
+  // only renders what GET /api/models reports; it never invents an id.
+
+  function setModelStatus(message, isError) {
+    const el = document.getElementById('modelStatus');
+    if (!el) return;
+    el.textContent = message || '';
+    el.style.color = isError ? 'var(--danger, #d9534f)' : '';
+  }
+
+  function availabilitySuffix(model) {
+    if (model.present === true) return ' (ready)';
+    if (model.present === false && model.download_required === true) return ' (download required)';
+    if (model.present === false) return ' (not downloaded)';
+    return ' (availability unknown)';
+  }
+
+  function applyModelDefaults(defaults) {
+    if (!defaults) return;
+    const setValue = (id, value) => {
+      const el = document.getElementById(id);
+      if (el && value !== undefined && value !== null) el.value = String(value);
+    };
+    setValue('advBeamSize', defaults.beam_size);
+    setValue('advTemperature', defaults.temperature);
+    setValue('advChunkLength', defaults.chunk_length);
+    setValue('advNoSpeechThreshold', defaults.no_speech_threshold);
+    setValue('advMinTurnDuration', defaults.min_turn_duration);
+    setValue('advMinSilence', defaults.min_silence);
+    setValue('advMinClusterSize', defaults.min_cluster_size);
+    setValue('advMinWordCount', defaults.min_word_count);
+    const cond = document.getElementById('advConditionOnPrev');
+    if (cond && typeof defaults.condition_on_prev === 'boolean') {
+      cond.checked = defaults.condition_on_prev;
+    }
+  }
+
+  async function loadModels() {
+    const select = document.getElementById('whisperModel');
+    if (!select) return;
+    select.disabled = true;
+    select.innerHTML = '';
+    const loading = document.createElement('option');
+    loading.value = '';
+    loading.textContent = 'Loading models…';
+    select.appendChild(loading);
+    setModelStatus('', false);
+
+    let payload;
+    try {
+      const resp = await fetch('/api/models');
+      if (!resp.ok) throw new Error('HTTP ' + resp.status);
+      payload = await resp.json();
+    } catch (err) {
+      modelCatalogueLoaded = false;
+      select.innerHTML = '';
+      const failed = document.createElement('option');
+      failed.value = '';
+      failed.textContent = 'Model list unavailable';
+      select.appendChild(failed);
+      setModelStatus('Could not load the model list (' + err.message + '). Check the server log, then reload the page.', true);
+      return;
+    }
+
+    MODEL_DEFAULTS = payload.defaults || null;
+    applyModelDefaults(MODEL_DEFAULTS);
+
+    select.innerHTML = '';
+    const models = payload.models || [];
+    if (models.length === 0) {
+      const none = document.createElement('option');
+      none.value = '';
+      none.textContent = 'No models in catalogue';
+      select.appendChild(none);
+      setModelStatus('The model catalogue is empty. Check config/models.json on the server.', true);
+      return;
+    }
+
+    // A null effective_default means the server could not resolve a usable
+    // default; offer an explicit placeholder instead of silently picking one.
+    if (!payload.effective_default) {
+      const placeholder = document.createElement('option');
+      placeholder.value = '';
+      placeholder.textContent = 'Select a model';
+      select.appendChild(placeholder);
+    }
+
+    models.forEach((model) => {
+      const opt = document.createElement('option');
+      opt.value = model.id;
+      opt.textContent = (model.label || model.id) + availabilitySuffix(model);
+      if (model.id === payload.effective_default) opt.selected = true;
+      select.appendChild(opt);
+    });
+
+    if (payload.effective_default) {
+      select.value = payload.effective_default;
+    } else {
+      select.value = '';
+    }
+
+    modelCatalogueLoaded = true;
+    select.disabled = false;
+
+    if (payload.configuration_error) {
+      setModelStatus(
+        'Configured default model is invalid (' + payload.configuration_error.message +
+        '). Pick a model explicitly or fix WHISPER_MODEL.',
+        true
+      );
+    } else if (!payload.effective_default) {
+      setModelStatus('No default model is configured. Pick one before transcribing.', true);
+    }
+  }
+
   // --- Init ---
   async function init() {
+    // Model availability gates transcription (see startTranscription /
+    // modelCatalogueLoaded), but it must not delay status, groups, or jobs
+    // initialization -- start it and let the rest proceed in parallel.
+    const modelsReady = loadModels();
+
     await fetchStatus();
     await fetchGroups();
     await fetchJobs();
@@ -1226,6 +1354,10 @@
     if (hasActive) {
       startPolling();
     }
+
+    // Let the (already running) selector load settle; its own error handling
+    // keeps the UI usable if it fails.
+    await modelsReady;
   }
 
   init();
