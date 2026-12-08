@@ -19,7 +19,7 @@ import tempfile
 import warnings
 from pathlib import Path
 
-from model_artifacts import plan_model_load
+from model_artifacts import construct_whisper_model, plan_model_load
 
 warnings.filterwarnings("ignore")
 
@@ -276,27 +276,24 @@ def main():
             _stage(
                 f"Artifact: Hub resolution for {plan.source}@{plan.revision or 'main'} (policy {plan.policy})"
             )
+        if plan.is_local and not plan.offline_guaranteed:
+            _stage(
+                f"Artifact: tokenizer not in snapshot; {plan.tokenizer_source}"
+            )
 
         _stage(f"Loading {model_size} on {device} ({compute_type})...")
-        _load_kwargs = {}
-        if plan.mode == "hub" and model_revision:
-            # Only request a revision the catalogue actually pins. If this
-            # faster-whisper predates revision support, fail loudly rather than
-            # silently loading a different snapshot than inventory inspected.
-            import inspect as _inspect
-
-            if "revision" not in _inspect.signature(WhisperModel.__init__).parameters:
-                raise RuntimeError(
-                    "MODEL_REVISION_UNSUPPORTED: pinned model revision "
-                    f"'{model_revision}' requires a faster-whisper that accepts "
-                    "'revision'"
-                )
-            _load_kwargs["revision"] = model_revision
         _t_load = _time.time()
         # Construction errors (CUDA OOM, unsupported compute type, invalid
         # config, files removed after resolution) propagate as-is: they are not
-        # download triggers and are never retried against the Hub.
-        model = WhisperModel(plan.load_target(), device=device, compute_type=compute_type, **_load_kwargs)
+        # download triggers and are never retried against the Hub. The shared
+        # helper applies the same artifact policy as the compute probe.
+        model = construct_whisper_model(
+            WhisperModel,
+            plan,
+            device=device,
+            compute_type=compute_type,
+            log=_stage,
+        )
         _load_s = _time.time() - _t_load
         _stage(f"Model loaded in {_load_s:.1f}s (policy {plan.policy}).")
 

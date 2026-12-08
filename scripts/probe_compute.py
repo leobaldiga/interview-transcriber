@@ -155,25 +155,36 @@ def probe_whisper_smoke(
     # Same artifact policy as the production worker: a complete cached snapshot
     # is loaded from disk instead of waiting on a Hub revision round-trip.
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-    from model_artifacts import plan_model_load
+    from model_artifacts import construct_whisper_model, plan_model_load
 
     plan = plan_model_load(
         model,
         revision,
         log=lambda message: print(f"[probe] {message}", file=sys.stderr, flush=True),
     )
-    load_kwargs = {}
-    if plan.mode == "hub" and revision:
-        import inspect
-
-        if "revision" not in inspect.signature(WhisperModel.__init__).parameters:
-            raise RuntimeError(
-                f"MODEL_REVISION_UNSUPPORTED: pinned revision '{revision}' requires "
-                "a faster-whisper that accepts 'revision'"
-            )
-        load_kwargs["revision"] = revision
-    model_obj = WhisperModel(
-        plan.load_target(), device=backend, compute_type=requested_compute_type, **load_kwargs
+    if plan.is_local:
+        print(
+            f"[probe] artifact: local snapshot {plan.local_dir} (commit {plan.commit}, "
+            f"policy {plan.policy})",
+            file=sys.stderr,
+            flush=True,
+        )
+    else:
+        print(
+            f"[probe] artifact: Hub resolution for {plan.source}@{plan.revision or 'main'} "
+            f"(policy {plan.policy})",
+            file=sys.stderr,
+            flush=True,
+        )
+    # Same construction path as the production worker (identical artifact
+    # policy, revision handling and offline guard); construction errors are
+    # reported as-is and never trigger a download retry.
+    model_obj = construct_whisper_model(
+        WhisperModel,
+        plan,
+        device=backend,
+        compute_type=requested_compute_type,
+        log=lambda message: print(f"[probe] {message}", file=sys.stderr, flush=True),
     )
     # Report the type CTranslate2 actually resolved, when it is introspectable.
     exercised = getattr(getattr(model_obj, "model", None), "compute_type", None)
@@ -186,6 +197,11 @@ def probe_whisper_smoke(
     segments = list(segments_gen)  # consuming the generator runs the decode
     result = {
         "model": plan.source,
+        "model_revision": plan.revision,
+        "artifact_policy": plan.policy,
+        "artifact_path": plan.local_dir,
+        "artifact_commit": plan.commit,
+        "artifact_offline_guaranteed": plan.offline_guaranteed,
         "device": backend,
         "compute_type": exercised or requested_compute_type,
         "requested_compute_type": requested_compute_type,
