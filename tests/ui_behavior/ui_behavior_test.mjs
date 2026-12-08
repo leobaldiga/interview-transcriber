@@ -208,6 +208,68 @@ async function checkNullDefaultScenario() {
   dom2.window.close();
 }
 
+async function checkIndependentInit() {
+  console.log("\n-- init is not gated on the model catalogue (finding #6) --");
+  const dom3 = new JSDOM(html, {
+    url: BASE + "/",
+    runScripts: "outside-only",
+    pretendToBeVisual: true,
+  });
+  const w3 = dom3.window;
+  const requested = [];
+  let modelsResolve;
+  const modelsPending = new Promise((res) => { modelsResolve = res; });
+  const jsonResponse = (obj) => ({
+    ok: true, status: 200, json: async () => obj, text: async () => JSON.stringify(obj),
+  });
+  const modelsPayload = {
+    catalogue_version: 1,
+    effective_default: "small",
+    configuration_error: null,
+    inventory: { status: "ok" },
+    models: [{ id: "small", label: "small", present: true, aliases: [] }],
+    defaults: {
+      beam_size: 1, temperature: 0.0, chunk_length: 20, no_speech_threshold: 0.6,
+      condition_on_prev: false, min_turn_duration: 1.2, min_silence: 0.7,
+      min_cluster_size: 35, min_word_count: 3,
+    },
+  };
+  // /api/models hangs until we release it; every other endpoint answers at once.
+  w3.fetch = (url) => {
+    requested.push(url);
+    if (url === "/api/models") return modelsPending.then(() => jsonResponse(modelsPayload));
+    if (url === "/api/status") return Promise.resolve(jsonResponse({}));
+    if (url === "/api/groups") return Promise.resolve(jsonResponse([]));
+    if (url === "/api/jobs") return Promise.resolve(jsonResponse([]));
+    return Promise.resolve(jsonResponse({}));
+  };
+  w3.XMLHttpRequest = class {
+    constructor() { this.upload = { addEventListener() {} }; }
+    open() {}
+    addEventListener() {}
+    send() {}
+  };
+  w3.EventSource = class { constructor() {} close() {} addEventListener() {} };
+  dom3.virtualConsole.on("jsdomError", () => {});
+
+  let released = false;
+  modelsResolve = ((orig) => () => { released = true; orig(); })(modelsResolve);
+
+  w3.eval(appJs);
+  // Let the independent (non-model) requests fire while /api/models is pending.
+  await new Promise((r) => setTimeout(r, 200));
+  check("status/groups/jobs initialize before the model catalogue resolves",
+    !released &&
+      requested.includes("/api/status") &&
+      requested.includes("/api/groups") &&
+      requested.includes("/api/jobs"),
+    requested.join(","));
+
+  modelsResolve();
+  await new Promise((r) => setTimeout(r, 100));
+  dom3.window.close();
+}
+
 async function main() {
   // --- 0. Model selector is driven by GET /api/models ---
   const modelSelect = $("whisperModel");
@@ -367,6 +429,9 @@ async function main() {
 
   // --- 7. Null effective_default: nothing selected, submission blocked ---
   await checkNullDefaultScenario();
+
+  // --- 8. Page init is not gated on the model catalogue ---
+  await checkIndependentInit();
 
   // --- report ---
   if (failures.length) {

@@ -180,39 +180,113 @@ def test_invalid_default_still_allows_explicit_valid_selection(invalid_default, 
 # --- verification state ---------------------------------------------------
 
 
-def test_verification_pass_is_reported_as_true(client):
+def test_verification_pass_is_reported_as_true(client, fake_worker):
     app._record_model_verification(
-        "large-v3-turbo", None, "/fake/python", {"backend": "cpu"}, {"status": "ok"}
+        "large-v3-turbo", "deadbeef", "/fake/worker/python", {"backend": "cpu"}, "auto",
+        {"status": "ok"},
     )
     payload = client.get("/api/models").json()
     entry = next(m for m in payload["models"] if m["id"] == "large-v3-turbo")
-    # The endpoint keys on the resolved worker interpreter, so a pass recorded
-    # for a different interpreter must not leak into this view.
-    assert entry["verified_usable"] in (True, None)
+    assert entry["verified_usable"] is True
+    assert entry["last_test_status"] == "passed"
 
 
 def test_failed_retest_clears_a_previous_pass():
     device = {"backend": "cpu"}
-    app._record_model_verification("small", None, "/fake/python", device, {"status": "ok"})
-    assert app._verification_for("small", None, "/fake/python", device)["status"] == "passed"
     app._record_model_verification(
-        "small", None, "/fake/python", device, {"status": "error", "message": "boom"}
+        "small", "deadbeef", "/fake/python", device, "auto", {"status": "ok"}
     )
-    record = app._verification_for("small", None, "/fake/python", device)
+    assert (
+        app._verification_for("small", "deadbeef", "/fake/python", device, "auto")["status"]
+        == "passed"
+    )
+    app._record_model_verification(
+        "small", "deadbeef", "/fake/python", device, "auto",
+        {"status": "error", "message": "boom"},
+    )
+    record = app._verification_for("small", "deadbeef", "/fake/python", device, "auto")
     assert record["status"] == "failed"
     assert record["error"] == "boom"
 
 
 def test_verification_is_keyed_to_the_configuration():
-    app._record_model_verification("small", None, "/fake/python", {"backend": "cpu"}, {"status": "ok"})
-    assert app._verification_for("small", None, "/other/python", {"backend": "cpu"}) is None
-    assert app._verification_for("small", None, "/fake/python", {"backend": "cuda", "id": "GPU-1"}) is None
-    assert app._verification_for("medium", None, "/fake/python", {"backend": "cpu"}) is None
+    device = {"backend": "cpu"}
+    app._record_model_verification("small", "deadbeef", "/fake/python", device, "auto", {"status": "ok"})
+    # A different interpreter, device, model, snapshot, or compute type must miss.
+    assert app._verification_for("small", "deadbeef", "/other/python", device, "auto") is None
+    assert (
+        app._verification_for("small", "deadbeef", "/fake/python", {"backend": "cuda", "id": "GPU-1"}, "auto")
+        is None
+    )
+    assert app._verification_for("medium", "deadbeef", "/fake/python", device, "auto") is None
+    assert app._verification_for("small", "cafef00d", "/fake/python", device, "auto") is None
+    assert app._verification_for("small", "deadbeef", "/fake/python", device, "float16") is None
+
+
+def test_pass_is_invalidated_when_the_snapshot_changes(client, fake_worker, monkeypatch):
+    """A pass recorded for one snapshot must not certify a different one."""
+    app._record_model_verification(
+        "large-v3-turbo", "deadbeef", "/fake/worker/python", {"backend": "cpu"}, "auto",
+        {"status": "ok"},
+    )
+    assert _smoke_item(client)["verified_usable"] is True
+
+    monkeypatch.setattr(
+        app.model_inventory,
+        "inspect_entry",
+        lambda entry, cache_path: {
+            "resolved_source": entry.source,
+            "resolved_commit": "cafef00d",  # the snapshot moved
+            "present": True,
+            "reason": None,
+            "inventory_error": None,
+            "download_required": False,
+        },
+    )
+    item = _smoke_item(client)
+    assert item["verified_usable"] is None
+    assert item["resolved_commit"] == "cafef00d"
+
+
+def test_pass_is_invalidated_when_the_compute_type_changes(client, fake_worker):
+    app._record_model_verification(
+        "large-v3-turbo", "deadbeef", "/fake/worker/python", {"backend": "cpu"}, "auto",
+        {"status": "ok"},
+    )
+    assert _smoke_item(client)["verified_usable"] is True
+    # A production compute-configuration change must invalidate the display.
+    assert (
+        app._verification_for("large-v3-turbo", "deadbeef", "/fake/worker/python", {"backend": "cpu"}, "float16")
+        is None
+    )
+
+
+def test_unknown_snapshot_identity_is_never_verified(client, fake_worker, monkeypatch):
+    """If the snapshot commit cannot be established, a pass is not claimed."""
+    monkeypatch.setattr(
+        app.model_inventory,
+        "inspect_entry",
+        lambda entry, cache_path: {
+            "resolved_source": entry.source,
+            "resolved_commit": None,
+            "present": None,
+            "reason": None,
+            "inventory_error": {"code": "REVISION_UNRESOLVED", "message": "unknown"},
+            "download_required": None,
+        },
+    )
+    app._record_model_verification(
+        "large-v3-turbo", None, "/fake/worker/python", {"backend": "cpu"}, "auto",
+        {"status": "ok"},
+    )
+    item = _smoke_item(client)
+    assert item["verified_usable"] is None
 
 
 def test_verified_usable_is_never_false(client):
     app._record_model_verification(
-        "small", None, "/fake/python", {"backend": "cpu"}, {"status": "error", "message": "x"}
+        "small", "deadbeef", "/fake/python", {"backend": "cpu"}, "auto",
+        {"status": "error", "message": "x"},
     )
     payload = client.get("/api/models").json()
     assert all(m["verified_usable"] is not False for m in payload["models"])
@@ -277,13 +351,35 @@ def test_unknown_or_missing_model_has_no_hint():
 
 @pytest.fixture
 def fake_worker(monkeypatch):
-    """A worker interpreter/env that resolves deterministically, no real venv."""
+    """A worker interpreter/env that resolves deterministically, no real venv.
+
+    The cache probe and snapshot inspection are stubbed too, so the recorder
+    and the readback path agree on a concrete ``resolved_commit`` without
+    touching a real Hub cache.
+    """
     monkeypatch.setattr(
         app.worker_runtime, "resolve_worker_python", lambda role: "/fake/worker/python"
     )
     monkeypatch.setattr(
         app.worker_runtime, "build_worker_env", lambda py_exe, device: {"HOME": "/fake/home"}
     )
+    monkeypatch.setattr(
+        app.model_inventory,
+        "probe_worker_cache",
+        lambda py_exe, env, *a, **k: {"cache_path": "/fake/cache", "origin": "module", "error": None},
+    )
+
+    def _inspect_entry(entry, cache_path):
+        return {
+            "resolved_source": entry.source,
+            "resolved_commit": "deadbeef",
+            "present": True,
+            "reason": None,
+            "inventory_error": None,
+            "download_required": False,
+        }
+
+    monkeypatch.setattr(app.model_inventory, "inspect_entry", _inspect_entry)
     return "/fake/worker/python"
 
 

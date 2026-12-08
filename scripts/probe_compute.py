@@ -124,17 +124,25 @@ def _tone_wav(path: str, seconds: float = 3.0, rate: int = 16000):
 
 
 def probe_whisper_smoke(
-    device: dict, model: str, audio_path: str | None, revision: str | None = None
+    device: dict,
+    model: str,
+    audio_path: str | None,
+    revision: str | None = None,
+    compute_type: str | None = None,
 ) -> dict:
     """Load the production model and run a complete decode (generator consumed).
 
     ``model`` is the catalogue's source repository (or a local path) and
     ``revision`` its pinned revision, so this probe loads the same snapshot
-    that inventory inspected and that production decoding requests.
+    that inventory inspected and that production decoding requests. The
+    ``compute_type`` matches the production compute configuration; the
+    returned ``compute_type`` reports the type actually exercised.
     """
     import tempfile
 
     from faster_whisper import WhisperModel
+
+    requested_compute_type = (compute_type or "auto").strip() or "auto"
 
     backend = device.get("backend", "cpu")
     if audio_path is None:
@@ -153,7 +161,11 @@ def probe_whisper_smoke(
                 "a faster-whisper that accepts 'revision'"
             )
         load_kwargs["revision"] = revision
-    model_obj = WhisperModel(model, device=backend, compute_type="auto", **load_kwargs)
+    model_obj = WhisperModel(
+        model, device=backend, compute_type=requested_compute_type, **load_kwargs
+    )
+    # Report the type CTranslate2 actually resolved, when it is introspectable.
+    exercised = getattr(getattr(model_obj, "model", None), "compute_type", None)
     segments_gen, info = model_obj.transcribe(
         audio_path,
         beam_size=1,
@@ -164,6 +176,8 @@ def probe_whisper_smoke(
     return {
         "model": model,
         "device": backend,
+        "compute_type": exercised or requested_compute_type,
+        "requested_compute_type": requested_compute_type,
         "segments": len(segments),
         "language": getattr(info, "language", None),
         "elapsed_seconds": round(time.time() - t0, 1),
@@ -241,7 +255,11 @@ def main():
                     result_file,
                     "ok",
                     probe_whisper_smoke(
-                        device, model, args.get("audio_path"), args.get("model_revision")
+                        device,
+                        model,
+                        args.get("audio_path"),
+                        args.get("model_revision"),
+                        args.get("compute_type"),
                     ),
                 )
         elif mode == "pyannote_smoke":

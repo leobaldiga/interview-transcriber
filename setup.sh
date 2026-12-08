@@ -199,16 +199,20 @@ fi
 # interface, so setup.sh forwards rather than reimplements them.
 if [ -n "$SETUP_MODEL" ] || [ -n "$SETUP_PREFETCH" ]; then
   echo ""
+  # Forward as ONE invocation so --model and --prefetch compose: install.py
+  # writes the selection and prefetches that same model in a single call.
+  INSTALL_ARGS=()
   if [ -n "$SETUP_MODEL" ]; then
-    .venv/bin/python install.py --model "$SETUP_MODEL"
+    INSTALL_ARGS+=("--model" "$SETUP_MODEL")
   fi
   if [ -n "$SETUP_PREFETCH" ]; then
     if [ "$SETUP_PREFETCH" = "1" ]; then
-      .venv/bin/python install.py --prefetch
+      INSTALL_ARGS+=("--prefetch")
     else
-      .venv/bin/python install.py --prefetch="$SETUP_PREFETCH"
+      INSTALL_ARGS+=("--prefetch=$SETUP_PREFETCH")
     fi
   fi
+  .venv/bin/python install.py "${INSTALL_ARGS[@]}"
 fi
 
 # ── Done ────────────────────────────────────────────────────────────

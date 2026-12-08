@@ -6,7 +6,7 @@
       "id": "large-v3-turbo",
       "engine": "whisper",
       "label": "large-v3-turbo",
-      "source": "Systran/faster-whisper-large-v3-turbo",
+      "source": "mobiuslabsgmbh/faster-whisper-large-v3-turbo",
       "revision": null,
       "aliases": ["turbo"],
       "languages": ["multi"],

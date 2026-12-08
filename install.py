@@ -223,49 +223,97 @@ def set_model(model_id: str) -> int:
     return 0
 
 
-def prefetch(model_id: str | None) -> int:
-    """Download model artifacts into the worker-resolved HF cache.
+def _parse_env_file(env_path: Path) -> dict:
+    """Parse KEY=value lines from .env (no dotenv dependency).
 
-    Uses the worker interpreter and its environment (never an assumed .venv)
-    and never loads a model onto a GPU. Opt-in only.
+    Blank/comment lines are ignored; one layer of surrounding quotes is
+    stripped. Production launches with `export $(grep -v '^#' .env | xargs)`,
+    so .env values override the shell for keys it defines — mirror that.
+    """
+    parsed: dict[str, str] = {}
+    if not env_path.exists():
+        return parsed
+    for line in env_path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        if not key:
+            continue
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+        parsed[key] = value
+    return parsed
+
+
+def prefetch(model_id: str | None) -> int:
+    """Download ONE model's artifacts into the worker-resolved HF cache.
+
+    ``model_id`` may be None, meaning "resolve the effective configured
+    default" (WHISPER_MODEL from .env, falling back to the packaged default).
+    Never iterates the whole catalogue — there is no download-all.
+
+    The interpreter and the download subprocess environment are derived from
+    the production-equivalent environment: os.environ overlaid by .env (with
+    .env winning for keys it defines), then worker_runtime.build_worker_env
+    applied on top. Never prints tokens or credential-bearing values.
     """
     import worker_runtime  # noqa: PLC0415
 
     model_registry, catalogue = _load_catalogue()
+
     if model_id:
         entry = catalogue.resolve(model_id)
         if entry is None:
             fail(f"Unknown model '{model_id}'. Run --list-models to see the catalogue.")
-        entries = [entry]
     else:
-        entries = list(catalogue.models)
+        configured = _env_value(BASE_DIR / ".env", "WHISPER_MODEL")
+        entry, error = model_registry.resolve_effective_default(catalogue, configured)
+        if entry is None:
+            fail(error["message"] if error else "No default model could be resolved.")
 
+    # Production-equivalent environment: shell overlaid by .env (.env wins).
+    overlaid = dict(os.environ)
+    overlaid.update(_parse_env_file(BASE_DIR / ".env"))
+
+    # Resolve the worker interpreter from THIS mapping (worker_runtime reads
+    # os.environ), restoring the process environment afterwards.
+    saved_env = dict(os.environ)
     try:
-        py_exe = worker_runtime.resolve_worker_python(worker_runtime.ROLE_WHISPER)
-    except worker_runtime.WorkerRuntimeError as exc:
-        fail(f"No worker environment available for prefetch: {exc}")
+        os.environ.clear()
+        os.environ.update(overlaid)
+        try:
+            py_exe = worker_runtime.resolve_worker_python(worker_runtime.ROLE_WHISPER)
+        except worker_runtime.WorkerRuntimeError as exc:
+            fail(f"No worker environment available for prefetch: {exc}")
+        # Build the worker env from the production-equivalent mapping so .env
+        # HF_* values win over shell values inside build_worker_env's copy.
+        env = dict(os.environ)
+        env.update(worker_runtime.build_worker_env(py_exe, {"backend": "cpu", "id": "cpu"}))
+    finally:
+        os.environ.clear()
+        os.environ.update(saved_env)
 
-    env = dict(os.environ)
-    env.update(worker_runtime.build_worker_env(py_exe, {"backend": "cpu", "id": "cpu"}))
-    token = _env_value(BASE_DIR / ".env", "HF_TOKEN") or _read_token_file()
+    token = overlaid.get("HF_TOKEN") or _read_token_file()
     if token:
         env["HF_TOKEN"] = token
 
-    for entry in entries:
-        echo(f"[..] Prefetching {entry.id} ({entry.source}) into the worker cache")
-        code = (
-            "import sys\n"
-            "from huggingface_hub import snapshot_download\n"
-            "snapshot_download(repo_id=sys.argv[1], revision=sys.argv[2] or None)\n"
-        )
-        result = subprocess.run(
-            [str(py_exe), "-c", code, entry.source, entry.revision or ""],
-            cwd=BASE_DIR,
-            env=env,
-        )
-        if result.returncode != 0:
-            fail(f"Prefetch failed for {entry.id}")
-        echo(f"[OK] {entry.id} prefetched")
+    echo(f"[..] Prefetching {entry.id} ({entry.source}) into the worker cache")
+    code = (
+        "import sys\n"
+        "from huggingface_hub import snapshot_download\n"
+        "snapshot_download(repo_id=sys.argv[1], revision=sys.argv[2] or None)\n"
+    )
+    result = subprocess.run(
+        [str(py_exe), "-c", code, entry.source, entry.revision or ""],
+        cwd=BASE_DIR,
+        env=env,
+    )
+    if result.returncode != 0:
+        fail(f"Prefetch failed for {entry.id}")
+    echo(f"[OK] {entry.id} prefetched")
     return 0
 
 
@@ -313,7 +361,9 @@ def build_parser() -> "argparse.ArgumentParser":
         metavar="ID",
         help=(
             "Download model artifacts into the worker-resolved HF cache and exit. "
-            "With no ID, prefetches every catalogue entry. Opt-in; never loads a model."
+            "With an ID, prefetches that model; with no ID, prefetches only the "
+            "effective configured default (WHISPER_MODEL from .env, else the "
+            "catalogue default). Opt-in; never loads a model."
         ),
     )
     return parser
@@ -324,12 +374,24 @@ def main(argv: "list[str] | None" = None) -> None:
     args = parser.parse_args(argv)
 
     # Model controls run before any venv work so they work on a bare machine.
+    # They compute ONE coherent operation so --model and --prefetch compose
+    # in a single invocation (setup.sh forwards both flags at once).
     if args.list_models:
         raise SystemExit(list_models())
-    if args.model:
+
+    if args.model or args.prefetch is not None:
+        model_id = args.model
+        if args.prefetch is not None:
+            # Explicit --prefetch ID wins; otherwise fall back to --model;
+            # otherwise (bare --prefetch) prefetch(None) resolves the
+            # effective configured default from .env.
+            model_id = args.prefetch or model_id
+            # Write the selection first so a bare --prefetch after --model
+            # sees the new WHISPER_MODEL, and so --model alone still works.
+            if args.model:
+                set_model(args.model)
+            raise SystemExit(prefetch(model_id))
         raise SystemExit(set_model(args.model))
-    if args.prefetch is not None:
-        raise SystemExit(prefetch(args.prefetch or None))
 
     echo("")
     echo("==========================================")

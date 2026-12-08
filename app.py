@@ -1156,49 +1156,72 @@ def _whisper_inventory_context():
     return py_exe, env, None
 
 
-def _verification_key(model_id: str, revision, py_exe, device_ref, compute_type=None):
+def _verification_key(model_id: str, commit, py_exe, device_ref, compute_type):
     """Identity of one smoke-test configuration.
 
-    A pass is only meaningful for the exact model snapshot, worker
-    interpreter, device, and compute type that produced it.
+    A pass is only meaningful for the exact model snapshot commit, worker
+    interpreter, device, and compute type that produced it. ``commit`` is the
+    resolved snapshot hash from inventory (or None when it could not be
+    established); a different snapshot or compute configuration must not match.
     """
     if isinstance(device_ref, dict):
         device_key = device_ref.get("id") or device_ref.get("backend") or "cpu"
-        if compute_type is None:
-            compute_type = device_ref.get("compute_type")
     else:
         device_key = "cpu"
     return (
         model_id,
-        revision or "",
+        commit or "",
         str(py_exe) if py_exe else "",
         str(device_key),
         compute_type or "",
     )
 
 
-def _record_model_verification(model_id: str, revision, py_exe, device_ref, result: dict) -> None:
+def _entry_resolved_commit(entry, py_exe, env):
+    """The snapshot commit inventory certifies for ``entry`` under this worker.
+
+    Returns None when the commit cannot be established -- in that case the
+    smoke pass is never displayed as ``verified_usable`` because a pass cannot
+    be tied to the snapshot the loader will actually use.
+    """
+    probe = model_inventory.probe_worker_cache(py_exe, env or {})
+    cache_path = probe.get("cache_path")
+    if not cache_path:
+        return None
+    return model_inventory.inspect_entry(entry, cache_path).get("resolved_commit")
+
+
+def _record_model_verification(
+    model_id: str, commit, py_exe, device_ref, compute_type, result: dict
+) -> None:
     """Record a smoke-test outcome. A failure clears any previous pass."""
-    key = _verification_key(model_id, revision, py_exe, device_ref)
+    key = _verification_key(model_id, commit, py_exe, device_ref, compute_type)
     ok = isinstance(result, dict) and result.get("status") == "ok"
     record = {
         "status": "passed" if ok else "failed",
         "error": None if ok else (result.get("message") if isinstance(result, dict) else "probe failed"),
+        "tested_compute_type": (result.get("result") or {}).get("compute_type")
+        if isinstance(result, dict)
+        else None,
         "at": datetime.now().isoformat(),
     }
     with _model_verification_lock:
         _model_verification[key] = record
 
 
-def _verification_for(model_id: str, revision, py_exe, device_ref) -> Optional[dict]:
-    key = _verification_key(model_id, revision, py_exe, device_ref)
+def _verification_for(model_id: str, commit, py_exe, device_ref, compute_type) -> Optional[dict]:
+    key = _verification_key(model_id, commit, py_exe, device_ref, compute_type)
     with _model_verification_lock:
         return _model_verification.get(key)
 
 
 @app.get("/api/models")
-async def list_models():
+def list_models():
     """The single source of truth for model identity and availability.
+
+    Declared synchronous so Starlette runs it in its threadpool: the inventory
+    performs blocking subprocess/filesystem work that must not stall the event
+    loop (other requests stay responsive while the cache is inspected).
 
     Always returns the full catalogue with HTTP 200, even when no worker
     environment exists -- availability is then reported as unknown, never as
@@ -1225,11 +1248,13 @@ async def list_models():
     inventory = model_inventory.inspect_catalogue(MODEL_CATALOGUE, py_exe, env, worker_error)
 
     device_ref = {"backend": "cpu"}
+    requested_compute_type = "auto"
     try:
         settings = _compute_store.load()
-        device_ref = compute_settings.resolve_settings_device(
-            settings, compute_devices.available_cuda_ids()
-        )
+        available = compute_devices.available_cuda_ids()
+        device_ref = compute_settings.resolve_settings_device(settings, available)
+        snapshot = compute_settings.build_job_snapshot(settings, available)
+        requested_compute_type = snapshot["transcription"].get("requested_compute_type", "auto")
     except (compute_settings.ComputeSettingsError, compute_devices.DeviceDiscoveryError):
         pass
 
@@ -1245,14 +1270,22 @@ async def list_models():
                 "inventory_error": inv.get("inventory_error"),
                 "download_required": inv.get("download_required"),
                 "resolved_source": inv.get("resolved_source"),
-                "source_origin": inv.get("source_origin"),
+                "resolved_commit": inv.get("resolved_commit"),
             }
         )
-        verification = _verification_for(entry.id, entry.revision, py_exe, device_ref)
-        passed = bool(verification and verification.get("status") == "passed")
+        commit = inv.get("resolved_commit")
+        verification = _verification_for(
+            entry.id, commit, py_exe, device_ref, requested_compute_type
+        )
+        # A pass only counts when it is tied to a resolved snapshot under the
+        # current production compute configuration.
+        passed = bool(verification and verification.get("status") == "passed" and commit)
         item["verified_usable"] = True if passed else None
         item["last_test_status"] = verification.get("status") if verification else None
         item["last_test_error"] = verification.get("error") if verification else None
+        item["tested_compute_type"] = (
+            verification.get("tested_compute_type") if verification else None
+        )
         models.append(item)
 
     return {
@@ -1446,6 +1479,20 @@ def _launch_probe(py_exe: Path, env: dict, probe_args: dict) -> dict:
 def _run_compute_test_blocking(test_id: str, device_ref: dict, include_smoke: bool) -> dict:
     """Sequential probe suite for one device. Must run under _gpu_work_lock."""
     results: dict = {"device": device_ref, "started_at": datetime.now().isoformat()}
+    # The compute type the smoke probe exercises must be the production one, so
+    # a pass is keyed to exactly the configuration production will use.
+    requested_compute_type = "auto"
+    try:
+        _settings = _compute_store.load()
+        _snapshot = compute_settings.build_job_snapshot(
+            _settings, compute_devices.available_cuda_ids()
+        )
+        requested_compute_type = _snapshot["transcription"].get("requested_compute_type", "auto")
+    except (
+        compute_settings.ComputeSettingsError,
+        compute_devices.DeviceDiscoveryError,
+    ):
+        pass
     for role in (worker_runtime.ROLE_WHISPER, worker_runtime.ROLE_PYANNOTE):
         try:
             py_exe = worker_runtime.resolve_worker_python(role)
@@ -1464,19 +1511,25 @@ def _run_compute_test_blocking(test_id: str, device_ref: dict, include_smoke: bo
             else:
                 # The production smoke probe must load exactly what production
                 # loads: the catalogue's source repository and revision for the
-                # effective default, not a hard-coded id or the default branch.
+                # effective default, with the same compute type production uses.
                 smoke_entry = MODEL_DEFAULT_ENTRY
                 if smoke_entry is not None:
                     smoke_args["model"] = smoke_entry.source
                     if smoke_entry.revision:
                         smoke_args["model_revision"] = smoke_entry.revision
+                    smoke_args["compute_type"] = requested_compute_type
             results[role]["smoke"] = _launch_probe(py_exe, env, smoke_args)
             if role == worker_runtime.ROLE_WHISPER and MODEL_DEFAULT_ENTRY is not None:
+                # Tie the pass to the snapshot the loader will really use and the
+                # exact compute type exercised, so a different snapshot or
+                # configuration cannot inherit it.
+                commit = _entry_resolved_commit(MODEL_DEFAULT_ENTRY, py_exe, env)
                 _record_model_verification(
                     MODEL_DEFAULT_ENTRY.id,
-                    MODEL_DEFAULT_ENTRY.revision if MODEL_DEFAULT_ENTRY else None,
+                    commit,
                     py_exe,
                     device_ref,
+                    requested_compute_type,
                     results[role]["smoke"],
                 )
     results["completed_at"] = datetime.now().isoformat()

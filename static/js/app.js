@@ -1330,7 +1330,11 @@
 
   // --- Init ---
   async function init() {
-    await loadModels();
+    // Model availability gates transcription (see startTranscription /
+    // modelCatalogueLoaded), but it must not delay status, groups, or jobs
+    // initialization -- start it and let the rest proceed in parallel.
+    const modelsReady = loadModels();
+
     await fetchStatus();
     await fetchGroups();
     await fetchJobs();
@@ -1350,6 +1354,10 @@
     if (hasActive) {
       startPolling();
     }
+
+    // Let the (already running) selector load settle; its own error handling
+    // keeps the UI usable if it fails.
+    await modelsReady;
   }
 
   init();

@@ -25,7 +25,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Dict, Mapping, Optional, Tuple
 
 from model_registry import Catalogue, ModelEntry
 
@@ -36,11 +36,12 @@ REQUIRED_SNAPSHOT_FILES: Tuple[str, ...] = ("model.bin", "config.json")
 CACHE_PROBE_TIMEOUT_S = 30.0
 
 # Runs under the worker interpreter. Reports the cache directory the worker's
-# own huggingface_hub resolves, plus faster-whisper's id -> repo mapping so the
-# catalogue's `source` can be checked against the installed runtime.
+# own huggingface_hub resolves. It deliberately does NOT import faster-whisper:
+# the catalogue's `source` is authoritative, so a private runtime mapping must
+# never be consulted to decide which repository to inspect.
 CACHE_PROBE_SOURCE = r"""
 import json
-out = {"cache": None, "origin": "module", "models": {}, "errors": []}
+out = {"cache": None, "origin": "module", "errors": []}
 try:
     from huggingface_hub.constants import HF_HUB_CACHE
     out["cache"] = HF_HUB_CACHE
@@ -50,11 +51,6 @@ except ImportError as exc:
 except Exception as exc:  # pragma: no cover - defensive
     out["origin"] = "error"
     out["errors"].append({"code": "CACHE_HELPER_FAILED", "message": "%s: %s" % (type(exc).__name__, exc)})
-try:
-    from faster_whisper.utils import _MODELS
-    out["models"] = dict(_MODELS)
-except Exception:
-    pass
 print(json.dumps(out))
 """
 
@@ -102,7 +98,7 @@ def probe_worker_cache(
 ) -> Dict[str, Any]:
     """Ask the worker interpreter where its HF cache lives.
 
-    Returns ``{"cache_path", "origin", "sources", "error"}`` where ``origin``
+    Returns ``{"cache_path", "origin", "error"}`` where ``origin``
     is ``"module"`` (worker-confirmed), ``"fallback"`` (derived because
     huggingface_hub is missing), or ``"error"``.
     """
@@ -118,21 +114,18 @@ def probe_worker_cache(
         return {
             "cache_path": None,
             "origin": "error",
-            "sources": {},
             "error": _err("WORKER_INTERPRETER_MISSING", f"worker interpreter not found: {py_exe}"),
         }
     except subprocess.TimeoutExpired:
         return {
             "cache_path": None,
             "origin": "error",
-            "sources": {},
             "error": _err("CACHE_HELPER_TIMEOUT", f"cache helper exceeded {timeout}s"),
         }
     except OSError as exc:
         return {
             "cache_path": None,
             "origin": "error",
-            "sources": {},
             "error": _err("CACHE_HELPER_FAILED", f"{type(exc).__name__}: {exc}"),
         }
 
@@ -146,19 +139,17 @@ def probe_worker_cache(
         payload = {}
 
     origin = payload.get("origin") or "error"
-    sources = payload.get("models") if isinstance(payload.get("models"), dict) else {}
     cache_path = payload.get("cache")
     errors = payload.get("errors") if isinstance(payload.get("errors"), list) else []
 
     if origin == "module" and cache_path:
-        return {"cache_path": str(cache_path), "origin": "module", "sources": sources, "error": None}
+        return {"cache_path": str(cache_path), "origin": "module", "error": None}
 
     if origin == "fallback":
         derived, fallback_error = fallback_cache_path(env)
         return {
             "cache_path": derived,
             "origin": "fallback",
-            "sources": sources,
             "error": fallback_error,
         }
 
@@ -174,7 +165,6 @@ def probe_worker_cache(
     return {
         "cache_path": None,
         "origin": "error",
-        "sources": sources,
         "error": _err("CACHE_HELPER_FAILED", detail or f"cache helper exited with code {proc.returncode}"),
     }
 
@@ -183,26 +173,52 @@ def _repo_dir_name(repo_id: str) -> str:
     return "models--" + repo_id.replace("/", "--")
 
 
-def _default_snapshot(snapshots_dir: Path):
-    """The snapshot the loader will use when no revision is pinned.
+def _resolve_snapshot(
+    repo_dir: Path, snapshots_dir: Path, revision: Optional[str]
+) -> Tuple[Optional[Path], Optional[str], Optional[Dict[str, str]]]:
+    """Resolve a catalogue ``revision`` to ``(snapshot_dir, commit, error)``.
 
-    Hugging Face writes the resolved commit hash of the default branch to
-    ``refs/main``. Inspecting that snapshot keeps inventory aligned with what
-    ``WhisperModel(...)`` will actually load. Returning None means the default
-    revision cannot be established; the caller must report unknown rather than
-    certify an arbitrary complete snapshot.
+    Handles a commit hash, a symbolic ref (``main``, a tag, or a branch such as
+    ``pr/123``), and the unset case (the default ``main`` ref). A symbolic ref
+    lives at ``refs/<name>`` and holds the resolved commit hash. When the
+    revision cannot be resolved we return a machine-readable error and the
+    caller must report presence as unknown -- certifying an arbitrary complete
+    snapshot would disagree with what the loader actually requests.
     """
-    ref = snapshots_dir.parent / "refs" / "main"
+    name = (revision or "").strip() or "main"
+
+    # A symbolic ref wins: refs/<name> holds the resolved commit hash.
+    ref = repo_dir / "refs" / Path(*name.split("/"))
     try:
-        if not ref.is_file():
-            return None
-        commit = ref.read_text(encoding="utf-8").strip()
-    except OSError:
-        return None
-    if not commit:
-        return None
-    candidate = snapshots_dir / commit
-    return candidate if candidate.is_dir() else None
+        if ref.is_file():
+            commit = ref.read_text(encoding="utf-8").strip()
+            if commit:
+                snapshot = snapshots_dir / commit
+                return (snapshot if snapshot.is_dir() else None), commit, None
+    except OSError as exc:
+        return None, None, _err(
+            "REVISION_UNREADABLE",
+            f"cannot read ref {name!r}: {type(exc).__name__}: {exc}",
+        )
+
+    # No symbolic ref. An explicit revision may itself be a commit hash that
+    # exists as a snapshot directory.
+    if revision:
+        snapshot = snapshots_dir / name
+        if snapshot.is_dir():
+            return snapshot, name, None
+        return None, None, _err(
+            "REVISION_UNRESOLVED",
+            f"revision {revision!r} does not resolve to a ref or snapshot",
+        )
+
+    # Unset revision and no usable refs/main: unknown, never an arbitrary
+    # complete snapshot elsewhere in the cache.
+    return None, None, _err(
+        "REVISION_UNRESOLVED",
+        "refs/main does not identify a usable snapshot; cannot determine which "
+        "revision the loader will request",
+    )
 
 
 def _check_snapshot(snapshot: Path) -> Tuple[bool, Optional[str]]:
@@ -230,14 +246,16 @@ def _check_snapshot(snapshot: Path) -> Tuple[bool, Optional[str]]:
 def inspect_entry(
     entry: ModelEntry,
     cache_path: Optional[str],
-    sources: Mapping[str, str],
 ) -> Dict[str, Any]:
-    """Inspect one catalogue entry against a resolved cache directory."""
-    resolved_source = sources.get(entry.id) or entry.source
-    source_origin = "worker" if entry.id in sources else "catalogue"
+    """Inspect one catalogue entry against a resolved cache directory.
+
+    The repository inspected is exactly ``entry.source`` -- the catalogue is
+    authoritative. A runtime/branch mapping is never consulted, so inventory,
+    production loading, prefetch, and the smoke probe all target the same repo.
+    """
     result: Dict[str, Any] = {
-        "resolved_source": resolved_source,
-        "source_origin": source_origin,
+        "resolved_source": entry.source,
+        "resolved_commit": None,
         "present": None,
         "reason": None,
         "inventory_error": None,
@@ -250,7 +268,7 @@ def inspect_entry(
         )
         return result
 
-    repo_dir = Path(cache_path) / _repo_dir_name(resolved_source)
+    repo_dir = Path(cache_path) / _repo_dir_name(entry.source)
     snapshots_dir = repo_dir / "snapshots"
 
     try:
@@ -264,41 +282,28 @@ def inspect_entry(
             result.update(present=False, reason="snapshot_missing", download_required=True)
             return result
 
-        if entry.revision:
-            candidates: List[Path] = [snapshots_dir / entry.revision]
-        else:
-            # The loader requests the repository's default revision when no
-            # revision is pinned, so inspect the snapshot refs/main points at --
-            # not an arbitrary complete snapshot elsewhere in the cache.
-            default_snapshot = _default_snapshot(snapshots_dir)
-            if default_snapshot is None:
-                # The loader will request the repository's default revision. If the
-                # cache cannot establish which commit that is, presence is unknown:
-                # certifying an arbitrary complete snapshot would disagree with what
-                # the loader loads, and reporting absent would fake a re-download.
-                result["inventory_error"] = _err(
-                    "REVISION_UNRESOLVED",
-                    "refs/main does not identify a usable snapshot; cannot determine "
-                    "which revision the loader will request",
-                )
-                return result
-            candidates: List[Path] = [default_snapshot]
-
-        if not candidates:
+        snapshot, commit, resolve_error = _resolve_snapshot(
+            repo_dir, snapshots_dir, entry.revision
+        )
+        result["resolved_commit"] = commit
+        if resolve_error is not None:
+            # Cannot establish which snapshot the loader will request: unknown,
+            # not "download required".
+            result["inventory_error"] = resolve_error
+            return result
+        if snapshot is None:
+            # The ref/commit resolved but its snapshot directory is absent:
+            # demonstrably missing artifacts.
             result.update(present=False, reason="snapshot_missing", download_required=True)
             return result
 
-        reasons: List[str] = []
-        for candidate in candidates:
-            present, reason = _check_snapshot(candidate)
-            if present:
-                result.update(present=True, reason=None, download_required=False)
-                return result
-            if reason:
-                reasons.append(reason)
-
-        reason = "broken_symlink" if "broken_symlink" in reasons else "incomplete_snapshot"
-        result.update(present=False, reason=reason, download_required=True)
+        present, reason = _check_snapshot(snapshot)
+        if present:
+            result.update(present=True, reason=None, download_required=False)
+        else:
+            result.update(
+                present=False, reason=reason or "incomplete_snapshot", download_required=True
+            )
         return result
 
     except (PermissionError, OSError) as exc:
@@ -344,7 +349,7 @@ def inspect_catalogue(
         for entry in catalogue.models:
             inventory["models"][entry.id] = {
                 "resolved_source": entry.source,
-                "source_origin": "catalogue",
+                "resolved_commit": None,
                 "present": None,
                 "reason": None,
                 "inventory_error": inventory["inventory_error"],
@@ -359,9 +364,8 @@ def inspect_catalogue(
         inventory["status"] = "unavailable"
         inventory["inventory_error"] = probe["error"]
 
-    sources = probe.get("sources") or {}
     for entry in catalogue.models:
-        inventory["models"][entry.id] = inspect_entry(entry, probe.get("cache_path"), sources)
+        inventory["models"][entry.id] = inspect_entry(entry, probe.get("cache_path"))
     return inventory
 
 

@@ -154,7 +154,7 @@ def test_alias_resolves_to_canonical_entry_with_its_metadata():
     entry = catalogue.resolve("turbo")
     assert entry is not None
     assert entry.id == "large-v3-turbo"
-    assert entry.source == "Systran/faster-whisper-large-v3-turbo"
+    assert entry.source == "mobiuslabsgmbh/faster-whisper-large-v3-turbo"
 
 
 def test_unknown_and_blank_identifiers_resolve_to_none():

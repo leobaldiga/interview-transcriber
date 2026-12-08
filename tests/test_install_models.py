@@ -5,6 +5,7 @@ anything, never create a venv, and never touch the real .env: BASE_DIR is
 redirected into tmp_path and the worker interpreter is faked.
 """
 
+import os
 import subprocess
 import types
 
@@ -110,22 +111,34 @@ def test_set_model_rejects_unknown_id_without_writing(sandbox):
     assert not (sandbox / ".env").exists()
 
 
-def test_prefetch_uses_the_worker_interpreter_and_env(sandbox, monkeypatch):
-    calls = []
-
-    fake_worker = types.SimpleNamespace(
+def _fake_worker(sandbox, *, resolve=None, build=None):
+    """A stand-in worker_runtime module for prefetch tests."""
+    return types.SimpleNamespace(
         ROLE_WHISPER="whisper",
         WorkerRuntimeError=RuntimeError,
-        resolve_worker_python=lambda role: sandbox / "worker-python",
-        build_worker_env=lambda py, device: {"WORKER_MARKER": "1"},
+        resolve_worker_python=resolve or (lambda role: sandbox / "worker-python"),
+        build_worker_env=build or (lambda py, device: {"WORKER_MARKER": "1"}),
     )
+
+
+def _install_fake_worker(monkeypatch, fake_worker):
     monkeypatch.setitem(__import__("sys").modules, "worker_runtime", fake_worker)
+
+
+def _record_run(monkeypatch):
+    calls = []
 
     def fake_run(cmd, **kwargs):
         calls.append({"cmd": cmd, "kwargs": kwargs})
         return subprocess.CompletedProcess(cmd, 0)
 
     monkeypatch.setattr(install.subprocess, "run", fake_run)
+    return calls
+
+
+def test_prefetch_uses_the_worker_interpreter_and_env(sandbox, monkeypatch):
+    _install_fake_worker(monkeypatch, _fake_worker(sandbox))
+    calls = _record_run(monkeypatch)
 
     assert install.prefetch("turbo") == 0
     assert len(calls) == 1
@@ -136,48 +149,119 @@ def test_prefetch_uses_the_worker_interpreter_and_env(sandbox, monkeypatch):
     assert calls[0]["kwargs"]["env"]["WORKER_MARKER"] == "1"
 
 
-def test_prefetch_all_entries_without_an_id(sandbox, monkeypatch):
-    calls = []
-    fake_worker = types.SimpleNamespace(
-        ROLE_WHISPER="whisper",
-        WorkerRuntimeError=RuntimeError,
-        resolve_worker_python=lambda role: sandbox / "worker-python",
-        build_worker_env=lambda py, device: {},
-    )
-    monkeypatch.setitem(__import__("sys").modules, "worker_runtime", fake_worker)
-    monkeypatch.setattr(
-        install.subprocess,
-        "run",
-        lambda cmd, **kw: (calls.append(cmd), subprocess.CompletedProcess(cmd, 0))[1],
-    )
+def test_bare_prefetch_resolves_the_effective_default_only(sandbox, monkeypatch):
+    """Bare --prefetch (no id, no WHISPER_MODEL) fetches the packaged default."""
+    _install_fake_worker(monkeypatch, _fake_worker(sandbox, build=lambda py, device: {}))
+    calls = _record_run(monkeypatch)
     assert install.prefetch(None) == 0
-    assert len(calls) == 3
+    assert len(calls) == 1
+    assert "Systran/faster-whisper-large-v3-turbo" in calls[0]["cmd"]
+
+
+def test_bare_prefetch_uses_whisper_model_from_env(sandbox, monkeypatch):
+    (sandbox / ".env").write_text("WHISPER_MODEL=small\n", encoding="utf-8")
+    _install_fake_worker(monkeypatch, _fake_worker(sandbox, build=lambda py, device: {}))
+    calls = _record_run(monkeypatch)
+    assert install.prefetch(None) == 0
+    assert len(calls) == 1
+    assert "Systran/faster-whisper-small" in calls[0]["cmd"]
+
+
+def test_bare_prefetch_with_invalid_default_fails_without_download(sandbox, monkeypatch):
+    (sandbox / ".env").write_text("WHISPER_MODEL=large-v9\n", encoding="utf-8")
+    _install_fake_worker(monkeypatch, _fake_worker(sandbox, build=lambda py, device: {}))
+    calls = _record_run(monkeypatch)
+    with pytest.raises(SystemExit) as exc:
+        install.prefetch(None)
+    assert exc.value.code == 1
+    assert calls == []
+
+
+def test_main_model_and_prefetch_compose_in_one_invocation(sandbox, monkeypatch):
+    """`--model small --prefetch` writes the selection AND prefetches only small."""
+    _install_fake_worker(monkeypatch, _fake_worker(sandbox, build=lambda py, device: {}))
+    calls = _record_run(monkeypatch)
+    with pytest.raises(SystemExit) as exc:
+        install.main(["--model", "small", "--prefetch"])
+    assert exc.value.code == 0
+    assert len(calls) == 1
+    assert "Systran/faster-whisper-small" in calls[0]["cmd"]
+    assert "WHISPER_MODEL=small" in (sandbox / ".env").read_text(encoding="utf-8")
+
+
+def test_main_model_alone_writes_selection_without_download(sandbox, monkeypatch):
+    _install_fake_worker(monkeypatch, _fake_worker(sandbox, build=lambda py, device: {}))
+    calls = _record_run(monkeypatch)
+    with pytest.raises(SystemExit) as exc:
+        install.main(["--model", "small"])
+    assert exc.value.code == 0
+    assert calls == []
+    assert "WHISPER_MODEL=small" in (sandbox / ".env").read_text(encoding="utf-8")
+
+
+def test_main_explicit_prefetch_id_downloads_that_model(sandbox, monkeypatch):
+    _install_fake_worker(monkeypatch, _fake_worker(sandbox, build=lambda py, device: {}))
+    calls = _record_run(monkeypatch)
+    with pytest.raises(SystemExit) as exc:
+        install.main(["--prefetch", "turbo"])
+    assert exc.value.code == 0
+    assert len(calls) == 1
+    assert "Systran/faster-whisper-large-v3-turbo" in calls[0]["cmd"]
+
+
+def test_prefetch_env_uses_dotenv_worker_python_and_cache(sandbox, monkeypatch):
+    """WHISPER_WORKER_PYTHON and HF_HUB_CACHE that exist only in .env are used."""
+    fake_py = str(sandbox / "env-worker-python")
+    (sandbox / ".env").write_text(
+        f"WHISPER_WORKER_PYTHON={fake_py}\nHF_HUB_CACHE=/from/env/cache\n",
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("WHISPER_WORKER_PYTHON", raising=False)
+    monkeypatch.delenv("HF_HUB_CACHE", raising=False)
+
+    def resolve(role):
+        return os.environ["WHISPER_WORKER_PYTHON"]  # must see the .env value
+
+    _install_fake_worker(
+        monkeypatch,
+        _fake_worker(sandbox, resolve=resolve, build=lambda py, device: {}),
+    )
+    calls = _record_run(monkeypatch)
+    assert install.prefetch("small") == 0
+    assert calls[0]["cmd"][0] == fake_py
+    assert calls[0]["kwargs"]["env"]["HF_HUB_CACHE"] == "/from/env/cache"
+
+
+def test_prefetch_dotenv_overrides_shell_for_shared_keys(sandbox, monkeypatch):
+    """.env wins over the shell (matching `export $(... .env)` in production)."""
+    monkeypatch.setenv("HF_HUB_CACHE", "/from/shell/cache")
+    (sandbox / ".env").write_text("HF_HUB_CACHE=/from/env/cache\n", encoding="utf-8")
+    _install_fake_worker(monkeypatch, _fake_worker(sandbox, build=lambda py, device: {}))
+    calls = _record_run(monkeypatch)
+    assert install.prefetch("small") == 0
+    assert calls[0]["kwargs"]["env"]["HF_HUB_CACHE"] == "/from/env/cache"
+
+
+def test_main_list_models_never_resolves_a_worker(sandbox, monkeypatch):
+    calls = _record_run(monkeypatch)
+    with pytest.raises(SystemExit) as exc:
+        install.main(["--list-models"])
+    assert exc.value.code == 0
+    assert calls == []
 
 
 def test_prefetch_fails_without_a_worker(sandbox, monkeypatch):
     def boom(role):
         raise RuntimeError("WORKER_NOT_CONFIGURED")
 
-    fake_worker = types.SimpleNamespace(
-        ROLE_WHISPER="whisper",
-        WorkerRuntimeError=RuntimeError,
-        resolve_worker_python=boom,
-        build_worker_env=lambda py, device: {},
-    )
-    monkeypatch.setitem(__import__("sys").modules, "worker_runtime", fake_worker)
+    _install_fake_worker(monkeypatch, _fake_worker(sandbox, resolve=boom, build=lambda py, device: {}))
     with pytest.raises(SystemExit) as exc:
         install.prefetch("small")
     assert exc.value.code == 1
 
 
 def test_prefetch_rejects_unknown_id(sandbox, monkeypatch):
-    fake_worker = types.SimpleNamespace(
-        ROLE_WHISPER="whisper",
-        WorkerRuntimeError=RuntimeError,
-        resolve_worker_python=lambda role: sandbox / "py",
-        build_worker_env=lambda py, device: {},
-    )
-    monkeypatch.setitem(__import__("sys").modules, "worker_runtime", fake_worker)
+    _install_fake_worker(monkeypatch, _fake_worker(sandbox, build=lambda py, device: {}))
     with pytest.raises(SystemExit):
         install.prefetch("large-v9")
 
