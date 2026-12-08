@@ -10,9 +10,9 @@ required fields, optionality, defaults, identifiers and versioning.
 Conventions used below
 
 - `T | None = None` means the field is optional and defaults to absent.
-- `xm` = `field(default_factory=Missing)`-style not-supplied marker is only used
-  where §3.4 needs "omitted" to differ from "explicit None"; that sentinel is
-  `UNSET: Final[object] = object()` defined in `records.py`.
+- "Omitted" vs "explicit `None`" (§3.4) is expressed with a real sentinel class,
+  not `object()`: `UnsetType` has no instances other than `Unset`, so a type
+  checker can exclude it from normal values. See §6.
 - `us` = integer UTC epoch microseconds (internal). Public/import boundaries use
   ISO-8601 UTC strings with microseconds; both are preserved on import.
 - All records are frozen value types except `*Draft` inputs and report
@@ -62,7 +62,8 @@ class Job:
     error_code: str | None = None
     error_summary: str | None = None
     current_run_id: str | None = None
-    current_revision_id: str | None = None
+    current_revision_id: str | None = None      # TXT authority (§3.6)
+    timed_revision_id: str | None = None        # words/JSON/SRT authority (§3.6)
     deletion_state: Literal["cleanup_pending"] | None = None
 
 @dataclass(frozen=True)
@@ -76,6 +77,7 @@ class JobSummary:                        # list surface; never carries segments
     num_speakers: int | None = None
     duration_s: float | None = None      # from selected revision, if any
     current_revision_id: str | None = None
+    timed_revision_id: str | None = None  # needed to detect split pointers without a detail read
     deletion_state: Literal["cleanup_pending"] | None = None
 
 @dataclass(frozen=True)
@@ -94,6 +96,12 @@ class JobQuery:
 class RunDraft:
     requested_settings_json: str
     settings_schema_version: int
+    # Who is creating this row. The runtime worker adapter (task 05) always
+    # passes "runtime"; the legacy importer (task 03) always passes
+    # "legacy_import". Written once, never updated (§3.7).
+    provenance: Literal["runtime","legacy_import"]   # required: no default,
+                                                      # so an importer cannot silently
+                                                      # mislabel a run as runtime
     model_source: str | None = None
     model_revision: str | None = None
     model_snapshot_json: str | None = None
@@ -109,7 +117,7 @@ class RunResult:                          # written by finish_run — NON-SUCCES
     # "complete" is deliberately not a member: a run reaches complete only via
     # Repository.finalize_success (contracts.md §3.5), which also creates and
     # selects the revision in the same transaction. Allowing RunResult to say
-    # "complete" would restore the circular prerequisite that finding 1 removed.
+    # "complete" would recreate the circular prerequisite §3.5 removed.
 
 @dataclass(frozen=True)
 class Run:
@@ -117,6 +125,7 @@ class Run:
     job_id: str
     attempt: int                          # 1-based; unique per job
     status: JobStatus
+    provenance: Literal["runtime","legacy_import"]   # who created this row (§3.7)
     started_at_us: int | None = None
     ended_at_us: int | None = None        # NULL == open attempt (ux_runs_one_open)
     stage: str | None = None
@@ -156,8 +165,12 @@ class JobEventDraft:                      # append-only diagnostic record
 RevisionOrigin = Literal["machine","structured_edit","text_only_manual",
                          "text_only_import","legacy_unknown"]
 
+def allocate_revision_id() -> str: ...     # uuid4 hex; called by the command owner
+def allocate_artifact_id() -> str: ...     # uuid4 hex; called before bytes are written
+
 @dataclass(frozen=True)
 class RevisionDraft:
+    id: str                               # allocated BEFORE filesystem preparation
     origin: RevisionOrigin
     run_id: str
     has_timing: bool
@@ -231,6 +244,35 @@ class SegmentQuery:
 `has_timing=False` with a non-empty `segments` tuple, or `has_timing=True`
 without timing on a segment, is a `ValidationError` (§3.1).
 
+## 2b. Identifier allocation (before any bytes are written)
+
+Every id used in a file path must exist before `ArtifactService.prepare` writes a
+byte, and the same value must be carried into the commit unchanged.
+
+| Id | Allocated by | When | Carried as |
+|---|---|---|---|
+| job | `create_job` / `accept_job` (§9.2) | job creation | `public_id` |
+| run | atomic acceptance / `Repository.create_run` | inside the run-insert transaction | `Run.id` |
+| revision | `allocate_revision_id()` by the **command owner** | **before** filesystem preparation | `RevisionDraft.id`, and inside `relative_path` |
+| artifact | `allocate_artifact_id()` inside `ArtifactService.prepare` | before staging | `PreparedArtifact.id`, and inside `relative_path` |
+| generation | the repository, **inside** the commit (`MAX(generation)+1` per `(job_id, kind)`) | during the insert | `Artifact.generation`; never in a path |
+
+Rules:
+
+1. `ArtifactService.prepare(public_id, run_id, revision_id, kind, data)` receives
+   the already-allocated revision id and returns a `PreparedArtifact` whose
+   `job_id`/`run_id`/`revision_id` name the exact target rows.
+2. A commit never reallocates: the inserted revision's id **is** `draft.id`, and
+   every `PreparedArtifact.revision_id` must equal it. A mismatch is
+   `Conflict{code:'artifact_target_mismatch'}` and the transaction rolls back —
+   the bytes stay as report-only orphans.
+3. `audio_conversion` is the one kind with no revision target
+   (`revision_id=""`, `run_id` set), which is why `artifacts.revision_id` is
+   `NULL`-able with a `CHK` that requires it for every other kind.
+4. Rejected alternative: letting `prepare` mint the revision id. That would make
+   the path and the row independent facts and is precisely the disagreement this
+   rule prevents.
+
 ## 3. Artifacts: publication and deletion records
 
 ```python
@@ -243,6 +285,12 @@ ArtifactRole = Literal["current_text","timed","run_audio"]   # §5.5 resolution 
 class PreparedArtifact:                   # P1/P2 result — bytes on disk, NO row
     id: str                               # artifact_id allocated before writing
     kind: ArtifactKind
+    # Target ownership: the exact rows this artifact will be attached to. The
+    # commit validates these against the transaction's final state (§3.4c) and
+    # rejects any mismatch with Conflict before inserting. Never inferred later.
+    job_id: str
+    run_id: str
+    revision_id: str                      # "" only for kind="audio_conversion" (§2.1 CHK)
     root_id: str
     relative_path: str                    # unique, immutable, no generation in path
     size_bytes: int
@@ -258,7 +306,7 @@ class FinalizeSuccess:                    # input to Repository.finalize_success
     prepared_artifacts: tuple[PreparedArtifact, ...]
     ended_at_us: int
     observed_compute_json: str | None = None
-    expected_version: int = 0             # jobs.row_version precondition
+    expected_version: int                 # jobs.row_version precondition; no default
 
 @dataclass(frozen=True)
 class FinalizeOutcome:
@@ -268,10 +316,38 @@ class FinalizeOutcome:
     artifacts: tuple[Artifact, ...]
 
 @dataclass(frozen=True)
-class RevisionOutcome:                    # commit_revision / *Service edit results
-    revision: TranscriptRevision
-    job: Job
+class RevisionOutcome:                    # result of all three §3.4 commands
+    job: Job                              # post-commit row: pointers + row_version
+    revision: TranscriptRevision          # created (3.4a) or pre-existing (3.4b/3.4c)
     artifacts: tuple[Artifact, ...] = ()
+    created_revision: bool = False        # True only for commit_edit_revision
+    pointers_changed: tuple[str, ...] = ()   # exact pointer fields mutated; () for 3.4c
+
+# --- 3.4a: create (and optionally select) a new edit revision -------------
+@dataclass(frozen=True)
+class EditRevision:                       # input to Repository.commit_edit_revision
+    draft: RevisionDraft                  # draft.id pre-allocated (never reallocated here)
+    expected_current_revision_id: "RevisionPrecondition"
+    expected_version: int                 # jobs.row_version
+    prepared_artifacts: tuple[PreparedArtifact, ...] = ()
+    select: bool = True                   # False = create history without moving pointers
+
+# --- 3.4b: select an existing revision ------------------------------------
+@dataclass(frozen=True)
+class SelectRevision:                     # input to Repository.select_revision
+    revision_id: str                      # must already exist and belong to this job
+    expected_current_revision_id: "RevisionPrecondition"
+    expected_version: int
+    prepared_artifacts: tuple[PreparedArtifact, ...] = ()   # regenerated exports, if any
+
+# --- 3.4c: attach regenerated artifacts to an existing revision -----------
+@dataclass(frozen=True)
+class ArtifactAttachment:                 # input to Repository.attach_artifacts
+    revision_id: str                      # existing target; no revision is created
+    role: ArtifactRole                    # authority that must already name the target
+    expected_revision_id: str             # value that pointer must still hold
+    expected_version: int
+    prepared_artifacts: tuple[PreparedArtifact, ...]
 
 @dataclass(frozen=True)
 class Artifact:
@@ -496,8 +572,36 @@ class StorageUnavailable(DomainError):    # -> 503, retryable or operator action
     retryable: bool = False               # busy/locked True; full/readonly/corrupt False
 
 # Precondition sentinel (§3.4): "omitted" must differ from "explicit None".
-UNSET: Final[object] = object()
-CurrentRevisionPrecondition = Union[str, None, object]   # str | None | UNSET
+class UnsetType:
+    """Exactly one instance, UNSET. It is not a value; a type checker can
+    exclude it from anything that accepts real revision ids."""
+    __slots__ = ()
+    _instance: ClassVar["UnsetType | None"] = None
+    def __new__(cls) -> "UnsetType":
+        if cls._instance is None:
+            cls._instance = super().__new__(cls)
+        return cls._instance
+    def __repr__(self) -> str:
+        return "UNSET"
+
+UNSET: Final[UnsetType] = UnsetType()
+
+# str   -> the pointer must still equal exactly this revision id
+# None  -> the pointer must be unset (no revision selected)
+# UNSET -> this pointer is not part of the precondition
+RevisionPrecondition = Union[str, None, UnsetType]
+CurrentRevisionPrecondition = RevisionPrecondition   # alias used in §3.4 prose
+TimedRevisionPrecondition = RevisionPrecondition
+
+def check_precondition(actual: str | None, expected: RevisionPrecondition) -> bool:
+    if isinstance(expected, UnsetType):
+        return True
+    return actual == expected
+
+# Row-version precondition (§3.4): always explicit, never defaulted.
+@dataclass(frozen=True)
+class VersionPrecondition:
+    expected: int                        # must equal jobs.row_version, else Conflict
 ```
 
 Existing HTTP error bodies keep their current shape
@@ -510,12 +614,12 @@ conflict today (characterized in
 
 | Task | Imports from `records.py` |
 |---|---|
-| 02 | everything except import-only records (`FinalizeSuccess`, `FinalizeOutcome`, `RevisionOutcome`, `PreparedArtifact` included) |
-| 03 | `LegacySource`, `RootMappings`, `LegacyJobRecord`, `LegacyRunRecord`, `LegacyTranscriptCandidate`, `LegacyDictionaryRecord`, `LegacyArtifactRecord`, `LegacyIssue`, `ImportReport`, `ImportCheckpoint`, plus `FinalizeSuccess`/`RunResult` for its worker adapter |
-| 04 | `PreparedArtifact`, `Artifact`, `ArtifactKind`, `CleanupReport`, `CleanupFailure`, `StorageError` |
-| 05 | `Job*`, `Run*`, `DeletionTicket`, `JobEventDraft`, `Page`, `Conflict` |
-| 06 | `RevisionDraft`, `TranscriptRevision`, `Segment*`, `Speaker*`, `CurrentRevisionPrecondition`, `RevisionOutcome`, `PreparedArtifact` |
-| 07 | `Artifact`, `PreparedArtifact`, `ArtifactKind`, `ArtifactRole`, `RevisionOutcome` |
+| 02 | every dataclass in this file: it owns the schema and the `Repository` methods that consume them. Nothing here is "import-only" to 02. |
+| 03 | `LegacySource`, `RootMappings`, `LegacyJobRecord`, `LegacyRunRecord`, `LegacyTranscriptCandidate`, `LegacyDictionaryRecord`, `LegacyArtifactRecord`, `LegacyIssue`, `ImportReport`, `ImportCheckpoint`, `PreparedArtifact`. Importer only — it does **not** call `finalize_success` and is **not** the runtime worker adapter (§14 in `contracts.md`). |
+| 04 | `PreparedArtifact`, `Artifact`, `ArtifactKind`, `ArtifactRole`, `allocate_artifact_id`, `CleanupReport`, `CleanupFailure`, `StorageError`. |
+| 05 | `Job*`, `Run*`, `DeletionTicket`, `JobEventDraft`, `Page`, `Conflict`, `RunResult`, `FinalizeSuccess`, `FinalizeOutcome`, `RevisionOutcome`. Owns the worker adapter and lifecycle. |
+| 06 | `RevisionDraft`, `TranscriptRevision`, `Segment*`, `Speaker*`, `RevisionPrecondition`, `UnsetType`, `UNSET`, `EditRevision`, `SelectRevision`, `ArtifactAttachment`, `RevisionOutcome`, `PreparedArtifact`, `allocate_revision_id`. |
+| 07 | `Artifact`, `PreparedArtifact`, `ArtifactKind`, `ArtifactRole`, `ArtifactAttachment`, `RevisionOutcome`. Export render/repair only. |
 | 08 | `Group`, `DictionaryScope`, `DictionaryEntry*` |
 | 09 / 10 | only the types crossing the HTTP boundary; MCP maps, never reads the DB |
 

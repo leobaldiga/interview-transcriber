@@ -176,6 +176,14 @@ def test_words_route_matches_api_fixture(client, storage):
     assert [w["text"] for w in body["words"]] == ["สวัสดี", "ครับ"]
     assert [w["start"] for w in body["words"]] == [0.125001, 0.700001]
     assert body["speakers"] == ["Speaker 0"]
+    # Characterized absence, not an oversight: today's payload carries no
+    # revision identifier, so a client cannot detect plaintext/timed divergence
+    # from this response. `docs/sqlite/contracts.md` §10.1 records that as a
+    # proposed additive API change (approval gated with Q2) and does not assume
+    # the field exists. If a task ever adds it, this assertion is the one that
+    # must be changed deliberately, together with that approval.
+    assert "revision_id" not in body
+    assert all("revision_id" not in w for w in body["words"])
 
 
 def test_manual_transcript_save_changes_txt_without_touching_words_or_srt(client, storage):

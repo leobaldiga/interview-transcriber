@@ -67,8 +67,8 @@ gaps it exposes is specified in `docs/sqlite/contracts.md`:
   legacy imports keep their original filenames as immutable artifact rows, so
   those routes no longer depend on a mutable job filename.
 
-Ownership and concurrency invariants (review finding 3) are in §3, the typed
-record/service surface (finding 4) in §6 plus `docs/sqlite/records.md`.
+Ownership and concurrency invariants are in §3, the typed record/service surface
+in §6 plus `docs/sqlite/records.md`.
 
 ## Second contract-review revisions (findings 1–5)
 
@@ -87,7 +87,8 @@ statements that contradicted each other.
   the job in `building_outputs` with no rows and only unreferenced orphan files —
   never a half-finalized success. `RunResult` no longer admits `complete`; it is
   the non-success type for `finish_run`, which is now explicitly *not* the success
-  path. Editing or reselecting on a terminal run is `commit_revision` (§3.4).
+  path. Editing, reselecting, and repairing exports on a terminal run are the three
+  separate commands in §3.4a–c.
 - **Plaintext vs timed authority (§3.6, §10.1).** `jobs.current_revision_id` is the
   plaintext authority for TXT; `jobs.timed_revision_id` is the authority for
   words/JSON/SRT/MCP timings. A genuinely TXT-only job has no timed revision and
@@ -121,10 +122,59 @@ statements that contradicted each other.
   `ensure_exports`, conditional on the pointer not moving. Genuinely unreferenced
   leftovers stay report-only.
 
-Seven design walkthroughs (first success, stale edit, plaintext save + timed
+Ten design walkthroughs (first success, stale edit, plaintext save + timed
 retrieval, queued-cancel crash, active-cancel crash, partial publication/failed
-commit, historical reselection with regeneration) are in `contracts.md` §17. They
-are design checks against the written contract, not fault-injection results.
+commit, historical reselection with regeneration, cross-attempt unresolved worker,
+split-pointer timed-export repair, concurrent pointer change during preparation)
+are in `contracts.md` §17. They are design checks against the written contract,
+not fault-injection results.
+
+## Third contract-review revisions (findings 1–4)
+
+- **Worker safety across attempts (§3.7, §4.2–4.3, §9.1, §9.3–9.5).** The previous
+  contract checked worker confirmation on the latest run only. A recovery could
+  close Run 1 as `interrupted` with `worker_stopped_at_us` NULL, retry could then
+  create Run 2 (the one-open-run index does not block it, because Run 1 already has
+  `ended_at_us`), Run 2 could complete with its own confirmation, and deletion
+  would inspect only Run 2 while Run 1's writer might still be alive. Resolution:
+  one named predicate, `may_still_write(job) = EXISTS(run: ended_at_us IS NOT NULL
+  AND worker_stopped_at_us IS NULL)`, evaluated over **every** run of the job
+  inside the retry-insert, worker-claim and deletion transactions. Confirmation is
+  never copied between runs, so a newer attempt cannot clear an older block. Run
+  provenance is typed (`runtime` vs `legacy_import`): imported historical rows
+  cannot still write and need no `worker_stopped_at_us`, so a legacy job stays
+  deletable without asserting that an unknown historical worker is stopped, while
+  a never-launched `queued` run is closed with the field set because nothing was
+  ever handed to a worker. The single-GPU-worker guarantee is enforced at the
+  claim: a slot is handed out only when no unresolved row exists anywhere **and**
+  each recorded PID probes dead; an unexecutable probe means "not stopped".
+- **Edit creation vs selection vs export repair (§3.4a–c, §5.5, §6, §17 W9/W10).**
+  `commit_revision` both inserted a new `RevisionDraft` and was used in prose to
+  select or repair existing revisions. Split into three commands with separate
+  input records (`EditRevision`, `SelectRevision`, `ArtifactAttachment`), each with
+  its own transaction, preconditions and conflict behavior. Repair now validates
+  the **role's own** pointer — `timed_revision_id` for JSON/SRT,
+  `current_revision_id` for TXT — so after a plaintext save
+  (`current_revision_id=R2`, `timed_revision_id=R1`) repairing R1's SRT succeeds
+  instead of comparing against R2 and failing, and it never creates a revision or
+  silently reselects plaintext.
+- **Typed records carry what the workflow needs (§5–6, `records.md`).**
+  `timed_revision_id` added to `JobDetail`, `JobSummary` and `RevisionOutcome`
+  consumers; `PreparedArtifact` names its `job_id`/`run_id`/`revision_id` so the
+  commit can validate target ownership transactionally instead of inferring it;
+  revision ids are allocated before filesystem preparation and carried through
+  draft → preparation → commit; `Unset` is a concrete single-instance sentinel type
+  (not `object()`, which would accept any value in a union); `expected_version` is
+  explicit everywhere and the `FinalizeSuccess.expected_version = 0` default is
+  gone.
+- **Smaller contradictions.** `row_version` increments exactly once per successful
+  logical mutation and not at all for an idempotent no-op; transcript selection is
+  no longer a status transition, so a `failed` job whose older revision is
+  selected stays `failed` (the matrix row that turned `failed` into `complete` is
+  removed); task 03 is the legacy importer only, with the runtime worker adapter in
+  task 05, artifact preparation in 04 and export rendering/repair in 07; §10.1 no
+  longer claims a `revision_id` field that the characterized words fixture does not
+  contain — that is recorded as a separate, unapproved additive API proposal.
 
 ## Current validation and limitations
 
@@ -133,9 +183,9 @@ are design checks against the written contract, not fault-injection results.
   tests.
 - No production behavior was changed by task 01.
 - Characterization tests executed on Linux, Python 3.14.7, pytest 9.2.0, FastAPI
-  0.165.2, from the repository virtualenv:
+  0.165.2, from the repository virtualenv, for this revision:
   `.venv/bin/python -m pytest tests/test_sqlite_contracts.py -v` → **8 passed,
-  0 failed, 0 skipped** (0.24s), 3 warnings.
+  0 failed, 0 skipped** (0.23s), 3 warnings.
 - Full existing suite, same interpreter and environment:
   `.venv/bin/python -m pytest tests/ -q` → **261 passed, 0 failed, 0 skipped,
   0 errors** (4.02s), 4 warnings.
@@ -143,7 +193,12 @@ are design checks against the written contract, not fault-injection results.
   `fastapi/applications.py` `on_event` deprecations, a `starlette.testclient`
   `httpx2` deprecation, and a `pydantic_settings` incomplete-field-definition
   warning.
-- Manual-save characterization now asserts the finding-2 behavior directly:
+- The words characterization now also asserts the **absence** of a
+  `revision_id` field at the top level and in every word object, matching
+  `words-response.json`. This pins §10.1's separation of characterized current
+  behavior from the proposed additive API change; it is not a claim that the field
+  should exist.
+- Manual-save characterization asserts the §10.1 behavior directly:
   words, SRT preview and SRT download are retrieved **after** a plaintext edit and
   compared to their pre-edit responses (identical, including `0.125001`-precision
   timings), while TXT serves the edited text.
