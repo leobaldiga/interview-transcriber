@@ -22,6 +22,7 @@ import json
 import os
 import sys
 import time
+from pathlib import Path
 
 
 def _write(result_file, status, payload, execution=None):
@@ -151,18 +152,39 @@ def probe_whisper_smoke(
         _tone_wav(audio_path)
 
     t0 = time.time()
-    load_kwargs = {}
-    if revision:
-        import inspect
+    # Same artifact policy as the production worker: a complete cached snapshot
+    # is loaded from disk instead of waiting on a Hub revision round-trip.
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from model_artifacts import construct_whisper_model, plan_model_load
 
-        if "revision" not in inspect.signature(WhisperModel.__init__).parameters:
-            raise RuntimeError(
-                f"MODEL_REVISION_UNSUPPORTED: pinned revision '{revision}' requires "
-                "a faster-whisper that accepts 'revision'"
-            )
-        load_kwargs["revision"] = revision
-    model_obj = WhisperModel(
-        model, device=backend, compute_type=requested_compute_type, **load_kwargs
+    plan = plan_model_load(
+        model,
+        revision,
+        log=lambda message: print(f"[probe] {message}", file=sys.stderr, flush=True),
+    )
+    if plan.is_local:
+        print(
+            f"[probe] artifact: local snapshot {plan.local_dir} (commit {plan.commit}, "
+            f"policy {plan.policy})",
+            file=sys.stderr,
+            flush=True,
+        )
+    else:
+        print(
+            f"[probe] artifact: Hub resolution for {plan.source}@{plan.revision or 'main'} "
+            f"(policy {plan.policy})",
+            file=sys.stderr,
+            flush=True,
+        )
+    # Same construction path as the production worker (identical artifact
+    # policy, revision handling and offline guard); construction errors are
+    # reported as-is and never trigger a download retry.
+    model_obj = construct_whisper_model(
+        WhisperModel,
+        plan,
+        device=backend,
+        compute_type=requested_compute_type,
+        log=lambda message: print(f"[probe] {message}", file=sys.stderr, flush=True),
     )
     # Report the type CTranslate2 actually resolved, when it is introspectable.
     exercised = getattr(getattr(model_obj, "model", None), "compute_type", None)
@@ -173,8 +195,13 @@ def probe_whisper_smoke(
         vad_filter=False,
     )
     segments = list(segments_gen)  # consuming the generator runs the decode
-    return {
-        "model": model,
+    result = {
+        "model": plan.source,
+        "model_revision": plan.revision,
+        "artifact_policy": plan.policy,
+        "artifact_path": plan.local_dir,
+        "artifact_commit": plan.commit,
+        "artifact_offline_guaranteed": plan.offline_guaranteed,
         "device": backend,
         "compute_type": exercised or requested_compute_type,
         "requested_compute_type": requested_compute_type,
@@ -184,6 +211,8 @@ def probe_whisper_smoke(
         "note": "Synthetic-tone fixture proves model load + decode execution; "
         "transcript quality is validated separately with a real interview.",
     }
+    result.update(plan.as_metadata())
+    return result
 
 
 def probe_pyannote_smoke(device: dict, hf_token: str, audio_path: str | None) -> dict:
