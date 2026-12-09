@@ -1,0 +1,28 @@
+{
+  "id": "fixture-job-01",
+  "filename": "synthetic_thai.wav",
+  "group": "Research Demo",
+  "status": "complete",
+  "step": "Done",
+  "created_at": "2026-01-02T03:04:05.123456",
+  "completed_at": "2026-01-02T03:05:06.654321",
+  "duration": 12.5,
+  "language": "th",
+  "secondary_language": "",
+  "num_speakers": 1,
+  "files": {
+    "txt": "outputs/Research Demo/fixture-job-01/synthetic_thai.txt",
+    "srt": "outputs/Research Demo/fixture-job-01/synthetic_thai.srt",
+    "json": "outputs/Research Demo/fixture-job-01/synthetic_thai_words.json",
+    "audio": "uploads/fixture-job-01_synthetic_thai.wav"
+  },
+  "error": null,
+  "whisper_model": "fixture-model",
+  "audio_path": "uploads/fixture-job-01_synthetic_thai.wav",
+  "compute": {
+    "transcription": {"backend": "cpu"},
+    "diarization": {"backend": "cpu"}
+  },
+  "adv": {"beam_size": 1, "temperature": 0.0},
+  "legacy_unknown": {"keep": true}
+}
