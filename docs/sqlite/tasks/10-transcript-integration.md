@@ -3,12 +3,12 @@ Status: task scaffold only; implementation not started.
 Supersedes: docs/sqlite/tasks/10-transcript-integration.md as written at c082af7 (pre-contract-rewrite).
 Integration base for this proposal: feature/sqlite @ ef1fb74 (PR #17 merged).
 Task branch: task/sqlite-10-transcript-integration   PR: #26   (branch and PR numbers retained)
-Depends on: 05, 09     Blocks: 12
+Depends on: 03, 05, 09     Blocks: 12
 
 ## Scope
 
-- Route/API adaptation for `select_revision` (§3.4b) and historical revision selection; the command and its transaction are provided by task 04, the revision rows and precondition verdicts by task 05.
-- `ExportService.render`: revision → PreparedArtifacts, using task 03's file primitives and task 04's `PreparedArtifact` type; rendering commits nothing.
+- Route/API adaptation for `select_revision` (§3.4b) and historical revision selection; the command, its transaction and the precondition evaluation are provided by task 04, the revision content/rows by task 05.
+- `ExportService.render`: revision → PreparedArtifacts, using task 03's file primitives and the `PreparedArtifact` type declared in task 02; rendering commits nothing.
 - `prepare_exports`: write-free preparation of export generations per §5.1–5.2 (filesystem first, one commit second).
 - `repair_exports`: drives exactly ONE `Repository.attach_artifacts` (§3.4c) owned by task 04 — one transaction, generation = max+1, state `published`. Task 10 owns no transaction of its own; it drives 04's single commit.
 - MCP/API parity validation including text-only vs timed behavior (§10.1): genuinely TXT-only jobs keep today's 404/unaligned behavior; a plaintext save on a timed job changes TXT only, with words/JSON/SRT/MCP timings still served from the unchanged timed revision.
@@ -31,7 +31,7 @@ Also excluded: transcript row construction or precondition semantics (task 05), 
 ## Acceptance
 
 - Selection routes drive task 04's `select_revision`; stale saves cannot silently overwrite newer edits; edits create traceable revisions.
-- `prepare_exports` is provably write-free; `repair_exports` is tested to drive exactly one `attach_artifacts` transaction — no second commit path exists.
+- `prepare_exports` is provably write-free with respect to the database: export preparation writes bytes and no database rows or pointers, asserted separately from task 04's commit, and task 10 owns no transaction of its own. `repair_exports` is tested to drive exactly one `attach_artifacts` transaction — no second commit path exists.
 - §10.1 parity is validated with characterization tests: text-only vs timed behavior matches the documented tables, including the re-fetched words/SRT comparison after a manual save; Thai text, speaker labels, timestamps and word payloads survive view/edit/export.
 - Exports correspond to the intended revision; failures cannot advertise stale content as current; manual edits to exported files are not silently supported in competition with authoritative DB revisions.
 - No competing proxy persistence authority, no fallback JSON writes, no unbounded transcript loads for list endpoints or polling; tests use temporary databases/files and fake runtime services.

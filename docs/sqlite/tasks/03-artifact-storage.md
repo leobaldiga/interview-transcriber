@@ -3,7 +3,7 @@ Status: task scaffold only; implementation not started.
 Supersedes: docs/sqlite/tasks/03-artifact-storage.md as written at c082af7 (pre-contract-rewrite).
 Integration base for this proposal: feature/sqlite @ ef1fb74 (PR #17 merged).
 Task branch: task/sqlite-03-artifact-storage   PR: #19   (branch and PR numbers retained)
-Depends on: 02     Blocks: 04
+Depends on: 02     Blocks: 09, 10
 
 ## Scope
 
@@ -21,7 +21,7 @@ This task supplies bytes and paths; it drives NO repository command and performs
 
 Deletion authorization is task 04's gate (`authorize_deletion`; contracts.md §5.4), and execution policy is tasks 11/12. Physical cleanup in task 03 means "delete these paths when a caller that holds authorization asks"; it must never decide that deletion is allowed.
 
-Excludes: database schema/migrations (task 02), typed records (task 04), the importer (task 07), export rendering/repair (task 10), worker/process handling (task 09). No arbitrary request-supplied filesystem paths are accepted.
+Excludes: database schema/migrations (task 02), shared declarations (task 02 — `PreparedArtifact` is imported from 02), the importer (task 07), export rendering/repair (task 10), worker/process handling (task 09). No arbitrary request-supplied filesystem paths are accepted.
 
 ## Boundaries inherited from the contracts
 

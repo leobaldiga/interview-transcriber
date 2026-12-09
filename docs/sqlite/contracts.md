@@ -12,15 +12,19 @@ silently chosen.
 > comments such as `# task 02`, and the §14 plan itself — uses the
 > pre-reconciliation numbering of §14, retained so the merged review record stays
 > intact. Canonical owner and dependency assignments, including the corrected
-> task 02 foundation-only scope, task 04's own private insertion primitives, and
-> the task 04 → task 05 edge, live in `docs/sqlite/ownership-matrix.md`, which is
-> the current ownership authority. Behavior, record shapes, signatures, schema
-> semantics, error codes, predicates and product policy in this file are
-> unaffected and remain authoritative.
+> task 02 declaration scope, task 04's own private insertion primitives, the
+> task 04 → task 05 edge, and the allocation of dictionary persistence to task
+> 04, live in `docs/sqlite/ownership-matrix.md`, which is the current ownership
+> authority. Behavior, record shapes, signatures, schema semantics, error codes,
+> predicates and product policy in this file are unaffected and remain
+> authoritative.
 >
-> Compact mapping: §14 02 → 02+04; 03 → 07; 04 → 03; 05 → 09+11; 06 → 05+10;
-> 07 → 10; 08 → 04 (groups) + 05 (dictionaries) + 08 (catalog surface);
-> 09 → 10; 10 → 10; 11 → 12; 12 → 12.
+> Read the numbers exactly once: a `task NN` label here means §14 row NN, and
+> matrix §3 ("§14 rows and where their work actually lives") is the only
+> translation. Do not re-apply §14 numbers to the canonical task identities,
+> which share the same digits but denote different work — §14 `03` is the
+> importer while canonical task 03 is artifact storage. Where a canonical owner
+> is needed in a current instruction, cite the matrix rather than a §14 label.
 
 First review (findings 1–5) delivered durable deletion tombstones, immutable
 artifact destinations, composite ownership constraints, typed records, and route

@@ -3,14 +3,14 @@ Status: task scaffold only; implementation not started.
 Supersedes: docs/sqlite/tasks/07-importer.md as written at c082af7 (pre-contract-rewrite).
 Integration base for this proposal: feature/sqlite @ ef1fb74 (PR #17 merged).
 Task branch: task/sqlite-07-importer   PR: #23   (branch and PR numbers retained)
-Depends on: 06 (and 02, 04 for records)     Blocks: 12
+Depends on: 02, 04, 06     Blocks: 12
 
 ## Scope
 
 - `storage/legacy_import.py`: idempotent import from task 06's normalized scan model. The scan traversal, conflict classification and report model are provided by task 06; the importer consumes them and does not duplicate legacy parsing.
-- Dry-run/report mode: dry-run is the default and read-only; apply writes through task 04's repository commands (contracts.md §12 entry points `inspect_legacy` / `import_legacy`, signatures as declared there).
+- Dry-run/report mode: dry-run is the default and read-only; apply writes only through task 04's committing repository commands — no direct transaction (contracts.md §12 entry points `inspect_legacy` / `import_legacy`, signatures as declared there).
 - Every imported run row is written with `provenance='legacy_import'` (§12). Imported runs carry no live process, so they are never assigned a `worker_stopped_at_us`; a numeric PID in legacy metadata is retained as source metadata only and is never used as liveness evidence.
-- Resume/repeat idempotency: import is idempotent on root+path+hash and checkpoints after each record; checkpoints commit atomically with the corresponding imported data (§12). Resuming an interrupted import produces no duplicates; rolled-back records cannot be falsely checkpointed.
+- Resume/repeat idempotency: import is idempotent on `(root_id, source_path, source_sha256)` and checkpoints after each record; checkpoints commit atomically with the corresponding imported data (§12). Resuming an interrupted import produces no duplicates; rolled-back records cannot be falsely checkpointed.
 - Validation reporting: post-import count/reference/content/timing validation and the §12 report schema (version 1) with issue code/severity/message, conflicting values and per-record status. Mismatches are reported honestly; success is never claimed from row counts alone.
 - Changed legacy inputs during scan/import produce a `source_changed` issue and a new reconciliation decision instead of an overwrite (§12); valid records import even when siblings are malformed.
 

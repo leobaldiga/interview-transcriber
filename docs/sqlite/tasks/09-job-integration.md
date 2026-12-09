@@ -3,13 +3,13 @@ Status: task scaffold only; implementation not started.
 Supersedes: docs/sqlite/tasks/09-job-integration.md as written at c082af7 (pre-contract-rewrite).
 Integration base for this proposal: feature/sqlite @ ef1fb74 (PR #17 merged).
 Task branch: task/sqlite-09-job-integration   PR: #25   (branch and PR numbers retained)
-Depends on: 04, 08     Blocks: 10, 11
+Depends on: 03, 04, 08     Blocks: 10, 11
 
 ## Scope
 
 - Job audio/pipeline integration: the app pipeline calls `finalize_success` through task 04's repository; submission, listing/detail, status, audio playback, worker-result ingestion, cancellation and deletion are wired to the declarative storage interface through task 08's seam.
 - THE OS PROCESS LIFECYCLE ADAPTER: worker spawn, PID recording, reap → wait → probe, and the `kill(pid, 0)` / process-table probe implementation, exposed as an interface that tasks 04 and 11 consume by injection.
-- The tests that assert real OS process behavior for spawn, PID recording, reap, wait and probe — these are the only tests that may claim OS process-lifecycle validation.
+- The tests that assert real OS process behavior for spawn, PID recording, reap, wait and probe. Adapter tests in task 09 and later integration tests may exercise real OS processes and may claim OS process-lifecycle validation; a test that used a fake or injected probe must never be described as OS process-lifecycle evidence.
 - Preserve public response contracts, immutable submitted model/compute settings, actual execution metadata, existing worker isolation/device routing, single-host processing/GPU serialization, playback range requests and safe artifact download resolution (read path provided by task 04 per §5.5).
 - Handle worker failure/cancellation and file-publication failures without falsely completed jobs or silent data loss; persist state without enabling automatic restart replay (recovery policy belongs to task 11).
 
@@ -29,7 +29,8 @@ Excludes: recovery policy and startup reconciliation (task 11); the DB gate itse
 
 ## Acceptance
 
-- Process tests assert real OS behavior: spawn records a PID, reap performs wait and probe in order, and probe semantics (`kill(pid, 0)` / process-table) are exercised against real processes. Only these tests may claim OS process-lifecycle validation.
+- Process tests assert real OS behavior: spawn records a PID, reap performs wait and probe in order, and probe semantics (`kill(pid, 0)` / process-table) are exercised against real processes. Adapter tests in task 09 and later integration tests may exercise real OS processes and may claim OS process-lifecycle validation; a test that used a fake or injected probe must never be described as OS process-lifecycle evidence.
+- Orchestration tests may use supplied prepared artifacts; they do not establish completed end-to-end export behaviour, which belongs to task 10.
 - Agreed legacy/SQLite endpoint contracts pass; intentional differences require explicit documentation/review. Job lists use bounded queries without loading every transcript.
 - Worker failures/cancellation cannot produce false completion or overwrite newer terminal state; accepted settings remain unchanged by later defaults; file/DB failure injection leaves recoverable reported states, not fabricated atomicity.
 - Playback/range/download references remain valid and root-safe; group moves do not relocate artifacts; shared originals survive deletion of another referencing job (deletion commands provided by task 04).

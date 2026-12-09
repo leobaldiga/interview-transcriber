@@ -17,7 +17,7 @@ Depends on: 02, 03, 04, 05, 06, 07, 08, 09, 10, 11     Blocks: — (terminal tas
 
 ## Ownership and exclusions
 
-Owns operational CLI/tooling, runbooks and synthetic backup/restore/cutover rehearsal tests. Reuses importer, repositories and storage interfaces; coordinates application changes rather than duplicating authority logic.
+Owns operational CLI/tooling, runbooks and synthetic backup/restore/cutover rehearsal tests. Reuses importer, repositories and storage interfaces; coordinates application changes rather than duplicating authority logic. Cutover is gated on Q1, Q6, Q7 and explicit operator approval; Q8 gates deployment validation and any cutover on a real filesystem; Q9 gates retention EXECUTION and any 'delete old exports' UI only — it is NOT a cutover gate.
 
 Excludes: actual production cutover, live-data access, service restart, merge/deploy, destructive cleanup, automatic relocation, permanent dual writes, new search/indexing, model/GPU changes, unreviewed schema redesign. Preparing tools/runbooks does not authorize executing those actions on a deployment; each live operation requires separate operator approval. Research content, credentials, backups and runtime database files stay out of Git and of logs/reports where unnecessary.
 
@@ -42,7 +42,8 @@ Excludes: actual production cutover, live-data access, service restart, merge/de
 - Q1 — conflicting legacy TXT/JSON/SRT authority: blocks cutover; the importer preserves and reports all until decided, and cutover requires zero unresolved blocking conflicts.
 - Q6 — same-name upload and index/per-job conflict resolution: blocks cutover; no heuristic may silently merge records.
 - Q7 — no tested backup/restore procedure: blocks cutover until this task validates a consistent DB + media/export snapshot and restore.
-- Q9 — retention policy for superseded artifact generations: gates retention EXECUTION; until decided, §5.4 retains them and promotion authorizes nothing.
+- Q8 — WAL validation on the real local filesystem: NFS/SMB placement of the database is unsupported; publication and locking must be safe on Windows. Gates deployment validation and any cutover onto a real filesystem; mocked or temporary-filesystem runs do not discharge it.
+- Q9 — retention policy for superseded artifact generations: gates retention EXECUTION and any 'delete old exports' UI only — it is NOT a cutover gate; until decided, §5.4 retains them and promotion authorizes nothing.
 - Operator approval: explicit gate for the cutover itself; dry-run precedes it and no live operation is authorized by tooling alone.
 
 ## Handoff

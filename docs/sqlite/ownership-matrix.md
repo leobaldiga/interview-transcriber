@@ -1,295 +1,445 @@
 # SQLite ownership / dependency / acceptance matrix
 
-This file is the single canonical ownership, dependency and acceptance matrix for
-tasks 02–12 of the SQLite migration. It supersedes the table in
-`docs/sqlite/contracts.md` §14 ("Ownership / dependency plan", file lines
-1469–1483) as the current ownership authority; §14 is retained for historical
-review only. Baseline: `feature/sqlite` @ `ef1fb741eb924626a531cf860c9470836b6577ed`
-(PR #17 merged). Authority for behavior remains `docs/sqlite/contracts.md` and
-`docs/sqlite/records.md` as merged at that commit. This matrix changes ownership
-labels only; it does not change signatures, record shapes, schema semantics,
-error codes, predicates, or product policy.
+Status: **revision 3 — documentation proposal, not approved; no implementation
+authorization.** This file is the single current ownership, dependency and
+acceptance matrix for tasks 02–12 of the SQLite migration.
 
-## Numbering collision and scope change
+Original behavioral baseline: `feature/sqlite` @
+`ef1fb741eb924626a531cf860c9470836b6577ed` (PR #17 merged). Behavior authority
+remains `docs/sqlite/contracts.md` and `docs/sqlite/records.md` as merged at that
+commit. Revision 3 reallocates ownership and delivery boundaries only. It does not
+change signatures, record shapes, schema semantics, error codes, predicates,
+column sets, or product policy.
 
-The collision (root cause): the §14 table publishes row numbers that do not match
-the branch/PR numbering that is authoritative for task identity. §14 says
-`03 — importer` and `07 — exports`, while the actual branches make task 03 the
-artifact-storage task and task 07 the importer; exports belong to task 10. The
-smallest explicit scope change is therefore: §14 rows 02, 05 and 06 are SPLIT
-across the branch numbering (02 → 02+04; 05 → 09+11; 06 → 05+10), and §14 rows
-03/04/07 are RELABELLED to branches 07/03/10. This is stated openly as a scope
-change, not hidden as a renumbering. §14's table is superseded as the current
-ownership authority; this file becomes the single current matrix.
+## 1. Precedence of ownership authorities
 
-## Mapping between contracts §14 rows and task branches
+1. **This file is the only current ownership authority.** Where any other current
+   document labels a task as owner, that label is either already canonical or is
+   superseded by this file.
+2. `contracts.md` and `records.md` merged text is authority for **behavior**:
+   interfaces, predicates, error codes, column sets, ordering rules, and policy.
+3. Explicitly historical tables and quotations — `contracts.md` §14, the §9.4
+   entry-point table's `(§14 "NN")` suffixes, `records.md` §7's historical table,
+   and the `tasks/01-contracts.md` "Downstream" list — are **review history, not
+   current assignments**. Their §14 numbers are not task identities.
+4. Task briefs under `docs/sqlite/tasks/` state scope and acceptance for one task
+   each and must agree with this file; where a brief and this file disagree about
+   *ownership*, this file wins and the brief is defective.
 
-| §14 row | §14 label | Carried by (canonical branch task) | Relation |
+Current interface and procedure sections of `contracts.md` carry **canonical**
+owner labels — for example the §6 class comments and the §9.4 entry-point table.
+Historical numbering appears only in the explicitly historical tables listed in
+(3). No section carries both without an adjacent label saying which it is.
+
+## 2. Numbering collision and the scope changes it forces
+
+The §14 table publishes row numbers that do not match the branch/PR numbering that
+is authoritative for task identity: §14 says `03 — importer` and `07 — exports`,
+while the real branches make task 03 artifact storage, task 07 the importer, and
+exports part of task 10.
+
+Three scope changes follow, stated openly rather than hidden as renumbering:
+
+- **Split (§14 02 → 02 + 04).** §14 row 02 bundled foundation, typed records,
+  every repository command and the gates. Canonical **02 is foundation and shared
+  declarations only**; **04 is repository behavior and every committing command**.
+- **Splits (§14 05 → 09 + 11; §14 06 → 05 + 10).** Runtime worker adapter and
+  pipeline orchestration to 09; durable queue, recovery policy and operations
+  drills to 11. Transcript revision construction to 05; route/API/MCP integration
+  and exports to 10.
+- **Relabels (§14 03 → 07; §14 04 → 03; §14 07 → 10).** Importer, media/files and
+  exports respectively.
+
+Two further scope changes are made **in this revision**, and are called out
+because they are not pure renumbering:
+
+- **Shared declarations move from 04 to 02** (§4). Revision 2 gave
+  `storage/records.py` to 04 while 04 depended on 03, and 03 returns
+  `PreparedArtifact` — a 03 → 04 → 03 delivery cycle. Declarations now ship in 02,
+  and **04 no longer depends on 03**.
+- **Dictionary persistence moves from 05 to 04** (§6.2). Revision 2 gave dictionary
+  scope repositories to 05 while forbidding 05 from opening or committing a
+  transaction, which left no deliverable write path. The committing commands are
+  now 04's; 05 keeps the §11 precedence and content policy; `CatalogService`
+  orchestration stays with 08.
+
+## 3. §14 rows and where their work actually lives (history)
+
+| §14 row | §14 label | Canonical owner | Relation |
 |---|---|---|---|
-| 02 | schema/repository | 02 db-foundation + 04 job-repositories | split (02 → 02+04) |
-| 03 | importer | 07 importer | relabel (03 → 07) |
-| 04 | media roots/files | 03 artifact-storage | relabel (04 → 03) |
-| 05 | jobs/queue | 09 job-integration + 11 queue-recovery | split (05 → 09+11) |
-| 06 | transcript revisions | 05 transcript-repositories + 10 transcript-integration | split (06 → 05+10) |
-| 07 | exports | 10 transcript-integration | relabel (07 → 10) |
-| 08 | groups/dictionaries | dictionary scope repositories → 05 transcript-repositories; group membership/lifecycle repositories → 04 job-repositories (origin brief line 24 and PR #20 body both assign the group repository layer there); only the `services/catalog.py`-style presentation surface stays with 08 | resolved: group persistence → 04, dictionary persistence → 05, catalog surface → 08 |
-| 09 | browser/API parity | 10 transcript-integration (route/API adaptation, `api/` fixtures green) | carried within 10 |
-| 10 | MCP parity | 10 transcript-integration (MCP/API parity validation incl. text-only vs timed behavior, §10.1) | carried within 10 |
-| 11 | operations | 12 cutover-operations | consolidated into 12 |
-| 12 | validation/cutover | 12 cutover-operations | consolidated into 12 |
+| 02 | schema/repository | 02 db-foundation + 04 job-repositories | split |
+| 03 | importer | 07 importer | relabel |
+| 04 | media roots/files | 03 artifact-storage | relabel |
+| 05 | jobs/queue | 09 job-integration + 11 queue-recovery | split |
+| 06 | transcript revisions | 05 transcript-repositories + 10 transcript-integration | split |
+| 07 | exports | 10 transcript-integration | relabel |
+| 08 | groups/dictionaries | group/dictionary **transactions** → 04; `CatalogService` orchestration → 08; dictionary precedence policy → 05 | split |
+| 09 | browser/API parity | 10 transcript-integration | carried within 10 |
+| 10 | MCP parity | 10 transcript-integration | carried within 10 |
+| 11 | operations | 12 cutover-operations | consolidated |
+| 12 | validation/cutover | 12 cutover-operations | consolidated |
 
-## Precedence of ownership authorities
+## 4. Shared declarations, errors, and the cycle they close
 
-1. `docs/sqlite/ownership-matrix.md` (this file) is the ONLY current ownership
-   authority.
-2. The merged `contracts.md` / `records.md` text is authority for BEHAVIOR:
-   record shapes, signatures, schema semantics, error codes, predicates,
-   product policy.
-3. Every task-number label embedded in `contracts.md` §6 class comments, the
-   §9.4 owner table, the §14 table, `records.md` §7, and the
-   `tasks/01-contracts.md` "Downstream" list is HISTORICAL (§14's
-   pre-reconciliation numbering) and must carry a visible historical banner
-   naming this matrix, with its canonical mapping shown.
+**Task 02 owns the dependency-free declaration layer**, in addition to database
+foundation:
 
-Canonical mapping of §14 rows to current tasks:
+- `storage/records.py` — the dataclasses, enums and type aliases declared in
+  `records.md` §1–§6: `Page`, `Cursor`, `UnsetType`/`UNSET`, `VersionPrecondition`,
+  `RevisionPrecondition`, `JobDraft`, `RunDraft`, `EditRevision`,
+  `SelectRevision`, `ArtifactAttachment`, `PreparedArtifact`, `WorkerProbe`,
+  `WorkerClaim`, `RecoveryReport`, `OperatorConfirmation`, `DictionaryScope`,
+  `DictionaryEntryDraft`, the legacy record types of `records.md` §5, and the
+  remaining declared records. Declarations are data types only: no query, no
+  connection, no transaction, no file I/O.
+- `storage/errors.py` — the **single domain-error hierarchy** declared in
+  `records.md` §6: `DomainError`, `ValidationError`, `NotFound`, `Conflict`,
+  `StorageError`, `StorageUnavailable`, and the declared error-code constants.
 
-| §14 row | Canonical task(s) |
-|---|---|
-| 02 | 02 + 04 |
-| 03 | 07 |
-| 04 | 03 |
-| 05 | 09 + 11 |
-| 06 | 05 + 10 |
-| 07 | 10 |
-| 08 | 04 (groups) + 05 (dictionaries) + 08 (catalog surface) |
-| 09 | 10 |
-| 10 | 10 |
-| 11 | 12 |
-| 12 | 12 |
+**One defining location per class.** Every declared record and exception class is
+defined exactly once, in the modules above. No second definition may exist with a
+different identity; a module that needs a class imports it. Task 02's earlier
+"database-level error taxonomy ONLY (unavailable, locked, read-only, corrupt,
+unsupported-schema)" scope is **withdrawn as an ownership label**: those are
+`StorageError`/`StorageUnavailable` **codes** of the one hierarchy, not a second
+hierarchy. `storage/errors.py` holds one module-level definition set;
+`storage/database.py` raises instances of those classes and defines no competing
+classes.
 
-## Canonical task matrix
+**How appendix materialization relates to implemented modules.** `records.md`'s
+python blocks are the normative *declaration* text, not the implementation. Task
+02's `storage/records.py` and `storage/errors.py` must materialize those blocks with
+the declared constructors, field names, field order, defaults, `Optional`/`| None`
+optionality, `frozen`/`slots` characteristics where declared, and error codes.
+Where a declaration carries an annotation the appendix expresses in prose — for
+example `RevisionPrecondition`'s three-state meaning — the annotation is preserved
+as a type alias or docstring, not invented as a runtime class. The appendix's
+declaration format is unchanged by this revision.
 
-| Task | Branch | PR | Owns | Excludes | Depends on | Blocks | Acceptance summary |
+**Consequence for the graph.** 03 returns `PreparedArtifact` and 04 consumes it;
+both now import the type from 02. **The 03 → 04 edge is removed** and the
+03 → 04 → 03 cycle cannot exist. 06 needs `records.md` §5's scan/report records and
+also imports them from 02; 06 is therefore added to the canonical import mapping in
+`records.md` §7.
+
+Materializing declarations does **not** make 02 a repository task. 02 owns no
+entity or business mutation command (§6, §7).
+
+## 5. Task allocation
+
+| Task | Branch | PR | Owns | Explicitly does not own | Depends on | Blocks | Acceptance evidence |
 |---|---|---|---|---|---|---|---|
-| 02 db-foundation | `task/sqlite-02-db-foundation` | #18 | `storage/database.py`, `storage/schema.py`, `storage/errors.py` (database-level error taxonomy ONLY: unavailable, locked, read-only, corrupt, unsupported-schema); constraint and migration tests; connection management; versioned schema creation/migrations; `foreign_keys` ON for every connection; agreed indexes; the explicit transaction primitive (BEGIN IMMEDIATE unit-of-work context manager); bounded busy handling; journal/WAL policy; deterministic `initialize()` (importing a module must not create a DB or migrate); thread/async-safe connection ownership | every repository/entity command, typed record modules, application endpoints, importer, artifact files, process handling | task 01 contracts (merged) | 03, 06, 04 | Tests prove versioned migrations, FK enforcement, the transaction primitive, bounded busy handling and deterministic `initialize()`. Task 02 owns the TRANSACTION PRIMITIVE only; it owns no transaction that spans tables (those belong to 04). |
-| 03 artifact-storage | `task/sqlite-03-artifact-storage` | #19 | `storage/paths.py`, `storage/files.py`, `ArtifactService.prepare` (filesystem only, commits nothing); staging with `O_EXCL`; fsync; no-clobber publication; hashing; report-only orphan detection helpers; physical-cleanup FILE primitives | drives NO repository command; performs NO authorization; physical cleanup means "delete these paths when a caller that holds authorization asks" — it must never decide that deletion is allowed | 02 | 04 | Tests prove `O_EXCL` staging, fsync, no-clobber publication, hashing and report-only orphan detection; no row is ever written and no deletion decision is made here. |
-| 04 job-repositories | `task/sqlite-04-job-repositories` | #20 | `storage/records.py` (typed record declarations from records.md — single owner for shared records); `storage/repository.py`; EVERY transaction-spanning command: `finalize_success` (§3.5), `create_run`, `claim_worker`, `authorize_deletion`, `mark_worker_stopped`, `attach_artifacts` (§3.4c), `resolve_artifact` (§5.5), `commit_edit_revision` (§3.4a), `select_revision` (§3.4b); the database-level gates `create_run`, `claim_worker`, `authorize_deletion` and their implementation tests (all evaluate the §3.7 predicate; `claim_worker` evaluates the global form); group membership/event repositories (`groups`, `jobs.group_id`, `deletion_log.entity_kind='group'`; records.md §1 "Catalog: jobs, runs, groups"), with group changes never relocating artifacts; **minimal PRIVATE in-transaction insertion primitives in `storage/repository.py`** (`_insert_revision_row`, `_insert_segment_rows`, `_insert_speaker_rows`) — required by `finalize_success` (§3.5) and `commit_edit_revision` (§3.4a); take already-validated drafts, execute INSERTs inside the caller's BEGIN IMMEDIATE, never open or commit a transaction, and are not public commands | transcript domain logic ONLY (narrowed exclusion): no revision/segment/speaker ROW CONSTRUCTION, no edit-precondition semantics, no speaker merge/rename semantics; no nested or independently committing repository calls (§5.2); does NOT own the insertion primitives' domain behavior (that is 05); does NOT own recovery closure or clearing as declared interfaces (those are the declared `recover_startup()` command and the declared `confirmation=` parameter of `mark_worker_stopped`, respectively) | 02, 03 (PreparedArtifact type for attach_artifacts/publication) | 05, 07, 08, 09, 11, 12 | `finalize_success` is ONE atomic repository transaction covering job/run state, revision/segments/speakers rows, artifact rows, pointers, `row_version`, and the event; gate tests cover all-runs and fail-closed claim cases per §3.7; the private insertion primitives are tested only within 04's own commands, never opened or committed independently. |
-| 05 transcript-repositories | `task/sqlite-05-transcript-repositories` | #21 | `storage/repository_transcripts.py` — the LATER domain behavior that is not required for 04's commands to be complete and testable: speaker rename/merge semantics; dictionary scope repositories; the three-state `stale_revision` / `expected_current_revision` precondition verdict functions; richer/standalone revision construction used by task 10's integration; reuse/extension of 04's private primitives | does NOT own `commit_edit_revision`, `select_revision`, or `finalize_success` as COMMANDS (those entry points and their transactions belong to 04); explicitly does NOT open a transaction or commit; does NOT own the minimal insertion primitives (those are 04's, because 04's own commands require them) | 04 — 05 consumes 04's private primitive interface (`_insert_revision_row`, `_insert_segment_rows`, `_insert_speaker_rows`); 04 does not consume 05 (and 02 for record declarations) | 10 | Tests prove row construction, precondition verdicts, rename/merge semantics and dictionary scope repositories as non-committing domain behavior callable only inside 04's transaction; no test may open or commit a transaction through these helpers. |
-| 06 legacy-scanner | `task/sqlite-06-legacy-scanner` | #22 | `storage/legacy_scan.py` — read-only traversal of `jobs.json` plus per-job directories including unindexed jobs; conflict classification; the normalized scan/report model that the importer consumes | non-destructive: no app-state writes, no deletion, no migration; report-only | 02 | 07 | Tests prove read-only traversal (including unindexed jobs), conflict classification and the normalized report model; no write, deletion or migration occurs. |
-| 07 importer | `task/sqlite-07-importer` | #23 | `storage/legacy_import.py` — idempotent import from 06's scan; `provenance='legacy_import'` run rows; dry-run/report mode; resume/repeat behavior; validation reporting | does NOT own exports, export rendering, export preparation or export repair (§14 row "07 — exports" is superseded; exports belong to task 10); also excluded: worker adapter, `finalize_success`, repository commands | 06 (and 02, 04 for records) | 12 | Tests prove idempotent import, dry-run/report mode, resume/repeat behavior and validation reporting against 06's scan model. |
-| 08 app-storage-seam | `task/sqlite-08-app-storage-seam` | #24 | `storage/adapter.py` — the transitional legacy-compatibility seam letting existing app paths read/write through the declarative storage interface while legacy files remain authoritative; caller-precondition enforcement at the seam | does not rewire routes (that is 09); does not activate SQLite as the system of record | 02, 04 | 09 | Tests prove the seam preserves split plaintext/timed authorities and no-clobber publication, and enforces caller preconditions at the seam. |
-| 09 job-integration | `task/sqlite-09-job-integration` | #25 | job audio/pipeline integration (app pipeline calls `finalize_success` through 04); the OS PROCESS LIFECYCLE ADAPTER: worker spawn, PID recording, reap → wait → probe, `kill(pid,0)`/process-table probe implementation, plus the tests that assert real OS process behavior | recovery POLICY (task 11 owns it and consumes 09's probe interface; 09 does not implement policy); the DB gate (04 owns it and calls an injected probe) | 04, 08 | 10, 11 | Tests assert real OS process behavior for spawn/PID/reap/probe; they are the only tests that may claim OS process-lifecycle validation. |
-| 10 transcript-integration | `task/sqlite-10-transcript-integration` | #26 | route/API adaptation for `select_revision` and historical revision selection; `ExportService.render` (revision → PreparedArtifacts); `prepare_exports` (write-free); `repair_exports` (drives exactly ONE `Repository.attach_artifacts` in 04); MCP/API parity validation including text-only vs timed behavior (§10.1) | export rendering/preparation/repair are assigned HERE, individually, and only here; owns no transaction of its own (`repair_exports` drives 04's single commit) | 05, 09 | 12 | Tests prove selection routes, write-free `prepare_exports`, `repair_exports` driving exactly one `attach_artifacts`, and §10.1 parity (text-only vs timed). |
-| 11 queue-recovery | `task/sqlite-11-queue-recovery` | #27 | durable queue and transitions (§9); startup recovery; interrupted-run closure; `cleanup_blocked` handling; the one-process guard; recovery-policy tests | does not implement OS probing — consumes 09's probe interface | 04, 09 | 12 | Recovery-policy tests run against 09's probe interface. With Q11 unresolved, recovery leaves `worker_stopped_at_us` NULL and the run stays blocked — that is the correct safe state, not a defect. |
-| 12 cutover-operations | `task/sqlite-12-cutover-operations` | #28 | backup/restore; integrity/FK checks; report-only reconciliation; retention EXECUTION (Q9); lock/read-only/full-disk drills; rollback runbook; dry-run then operator-approved cutover on synthetic data | — | 02–11 | — | Cutover is gated on Q1, Q6, Q7, Q9 and explicit operator approval; drills and the rollback runbook are acceptance artifacts. |
+| 02 db-foundation | `task/sqlite-02-db-foundation` | #18 | `storage/database.py` (connection management, thread/async-safe connection ownership, `BEGIN IMMEDIATE` unit-of-work primitive, bounded busy handling, journal/WAL policy); `storage/schema.py` (versioned creation and migrations, agreed indexes and constraints, `foreign_keys` ON); `storage/records.py` and `storage/errors.py` **declarations** (§4); deterministic `initialize()`; constraint, migration and declaration-materialization tests | every entity/business mutation command; entity repositories; application endpoints; artifact files; process handling; importer | task 01 (merged) | 03, 04, 06, 08 | Versioned migrations and upgrades tested for rollback and repeat invocation; unsupported versions fail without destructive change; FK enforcement per connection; transaction-primitive rollback and bounded busy handling under lock contention; `initialize()` deterministic with import side-effect free; every record/exception declared in `records.md` §1–§6 materializes importable with unchanged shapes. Tests may claim schema, constraint, migration, transaction-primitive and declaration behavior only |
+| 03 artifact-storage | `task/sqlite-03-artifact-storage` | #19 | `storage/paths.py`, `storage/files.py`; `ArtifactService.prepare` (filesystem only, commits nothing); staging → `O_EXCL` → `fsync` → no-clobber publication; hashing; report-only orphan inventory; physical file cleanup of already-committed deletions (§4.2 ordering) | any database write or pointer; deletion authority; `attach_artifacts` | 02 | 07, 09, 10 | Path allocation, no-clobber behaviour, staging/fsync durability, hashing, report-only orphan inventory and cleanup-after-commit ordering; uses `PreparedArtifact` imported from 02. No claim of repository-command behaviour |
+| 04 job-repositories | `task/sqlite-04-job-repositories` | #20 | `storage/repository.py` and **every committing command** with its complete transactional validation (§6, §7); database-level gates `create_run`/`claim_worker`/`authorize_deletion`; group and dictionary committing paths; recovery's per-run transaction helper (§8); private in-transaction insertion primitives | shared declarations (02); artifact bytes and publication (03); transcript content policy and speaker rename/merge semantics (05); route/API/MCP integration (10); process adapter (09); recovery *timing* policy (11); importer (07) | 02 | 05, 07, 08, 09, 11 | Every committing command atomic; gates evaluate §3.7 / §9.4 by reference; all §3.4 preconditions and conflicts enforced in-transaction; rollback, retry and conflict cases tested against synthetic temporary databases |
+| 05 transcript-repositories | `task/sqlite-05-transcript-repositories` | #21 | transcript **content and policy**: which rows a revision/merge/rename produces; text and edit draft preparation from caller input; speaker rename/merge semantics; dictionary **precedence** resolution per §11; richer/standalone revision construction for 10; non-committing row builders | any committing command; every transaction; §3.4 precondition and conflict validation (04's); dictionary persistence (04's); shared declarations (02) | 02, 04 | 10 | Row construction, rename/merge semantics and dictionary precedence proven through 04's declared commands; no test opens or commits a transaction through a 05 helper |
+| 06 legacy-scanner | `task/sqlite-06-legacy-scanner` | #22 | read-only legacy reader/normalization/report module; `inspect_legacy` dry-run scan (read-only); `LegacyJobRecord`/`LegacyRunRecord`/`LegacyTranscriptCandidate`/`LegacyDictionaryRecord`/`LegacyArtifactRecord`/`LegacyIssue` **used only, imported from 02**; synthetic fixtures | any write; any checkpoint; import application | 02 | 07 | Scan and report output over synthetic legacy trees; read-only proven; malformed and conflicting inputs reported, never merged |
+| 07 importer | `task/sqlite-07-importer` | #23 | `storage/legacy_import.py`; normalized records and import report; `import_legacy` apply orchestration with per-record checkpoints and `provenance='legacy_import'` run rows, written through 04's commands | exports, rendering, preparation or repair (10); any direct transaction; any schema change; worker adapter | 02, 04, 06 | 12 | Idempotence on `(root_id, source_path, source_sha256)`; checkpoint resumability; apply writes only through 04's committing commands; conflicts reported not merged. **Not an exports task.** |
+| 08 app-storage-seam | `task/sqlite-08-app-storage-seam` | #24 | legacy-side adapter seam; `CatalogService` presentation/orchestration surface (`create_group`, `delete_group`, `upsert_dictionary`, `resolve_dictionary`) calling 04's committing commands; no direct SQL | group/dictionary transaction implementation (04); dictionary precedence policy (05); route/API rewiring (10) | 02, 04 | 09 | Seam calls only declared service/repository surfaces; one unit-of-work call per user action; no nested commit |
+| 09 job-integration | `task/sqlite-09-job-integration` | #25 | `JobService` job/run orchestration (`accept_job`, `request_cancel`, `retry_job`, `delete_job`, `run_cleanup`); runtime worker adapter: spawn, PID recording, `waitpid` reap, `kill(pid,0)`/process-table probe; pipeline staging and artifact hand-off through 03 → 04 | committing transactions (04); recovery timing policy (11); export rendering, preparation or repair (10) | 03, 04, 08 | 10, 11 | Atomic acceptance of job and initial run through one unit-of-work; spawn/reap/probe order asserted; adapter tests may exercise real OS processes and may claim OS process-lifecycle validation. Orchestration tests may use supplied prepared artifacts; they do **not** establish completed end-to-end export behaviour |
+| 10 transcript-integration | `task/sqlite-10-transcript-integration` | #26 | routes and API adaptation to the repository/service commands; historical revision selection; MCP/API parity including text-only vs timed behaviour (§10.1); `ExportService.render`, `prepare_exports` (write-free) and `repair_exports`, with exactly one `attach_artifacts` call per action | committing transactions (04); transcript row policy (05); physical file publication (03) | 03, 05, 09 | 12 | Route/API behaviour preserved against characterization fixtures; exactly one commit per user action; export preparation writes bytes and no rows or pointers, asserted separately from 04's commit |
+| 11 queue-recovery | `task/sqlite-11-queue-recovery` | #27 | durable queue; startup recovery **policy** — which runs to close, when, and with what outcome; one-process guard policy; operational recovery drills | the per-run recovery transaction (04's internal helper, §8); OS probing (09); committing any transaction | 04, 09 | 12 | Policy branches tested against controllable fakes for probe and time; asserts the decision, and that the database write is delegated to 04's declared helper. No OS-lifecycle claim and no direct commit |
+| 12 cutover-operations | `task/sqlite-12-cutover-operations` | #28 | backup/restore; integrity/FK checks; report-only reconciliation; retention **execution** of an approved Q9 policy; lock/read-only/full-disk drills; rollback runbook; dry-run then operator-approved cutover | creating deletion authority from supersession; deciding Q1/Q6/Q7/Q9/Q11; autonomous cutover | 02–11 | — (terminal) | Drills, restore validation, integrity reports, rollback runbook, operator-approved cutover record |
 
-## Transaction-spanning command ownership
+Task 12 is terminal and lists no `Blocks:` successors; its inbound edges are
+recorded once in its own `Depends on:` line.
 
-Exactly one owner per command:
+## 6. Complete write-path inventory
 
-| Command | Owner | Note |
-|---|---|---|
-| finalize_success | 04 | one atomic TX: job/run state, revision+segments+speakers, artifacts, pointers, version, event |
-| create_run | 04 | DB gate, NOT may_still_write(:job) |
-| claim_worker | 04 | DB gate, GLOBAL §3.7 form |
-| authorize_deletion | 04 | DB gate, NOT may_still_write(:job) |
-| mark_worker_stopped | 04 | records liveness proof only |
-| commit_edit_revision | 04 | TX + pointer + row_version + event; rows inserted by 04's private in-transaction primitives; 05 owns the precondition verdict functions |
-| select_revision | 04 | TX + pointer + row_version + event |
-| attach_artifacts | 04 | one TX, generation=max+1, state='published' |
-| resolve_artifact | 04 | read path per §5.5 |
-| recover_startup — recovery closure (the `close_interrupted_run` helper; NOT a declared method) | 04 | one `BEGIN IMMEDIATE` per open run, appends `run_recovered` (`contracts.md` line 995; §9.3 line 1226); task 11 decides *when* |
-| mark_worker_stopped — §9.5 clearing via the declared `confirmation=` parameter (the name `record_operator_confirmation` is NOT a declared method) | 04 | one `BEGIN IMMEDIATE` writing the `operator_confirmation` row and setting `worker_stopped_at_us` + `confirmed_by`/`confirmed_at_us` (`contracts.md` line 985); who may assert it is Q11; task 11 decides *when* |
+Every write path is listed. "Declared" cites `contracts.md` §6 by class and method;
+`records.md` §7 carries the canonical import mapping. A path is never assumed to be
+a public method merely because the behavior exists.
 
-Nine declared commands (eight transactional commands plus the §5.5 read path
-`resolve_artifact`), plus two transaction paths that ride on
-declared interfaces rather than new ones (recovery closure inside the declared
-`JobService.recover_startup()` command, and §9.5 clearing through the declared
-`confirmation=` parameter of `mark_worker_stopped`), one owner each. They are
-listed explicitly because an earlier draft carried only nine commands and left
-those two transactions ownerless: task 11 decides policy and *when* to call
-them, task 04 commits them.
+### 6.1 Foundation writes (owner 02)
 
-### Interface status of recovery and clearing
+| Write path | Declared interface | Owner | Transaction | Module |
+|---|---|---|---|---|
+| create schema at a version; apply ordered migrations; set `PRAGMA`/journal policy | internal path; no public command declared — the entry point is deterministic `initialize()` | 02 | 02's unit-of-work primitive; **may span multiple tables** | `storage/schema.py`, `storage/database.py` |
 
-- `close_interrupted_run` is NOT a declared method. It is an internal helper
-  inside the declared public command `JobService.recover_startup()`
-  (`contracts.md` line 995). The transaction behavior is fixed by §9.3
-  (line 1226): recovery writes exactly one transaction per run and appends
-  `run_recovered` — one `BEGIN IMMEDIATE` per open run inside the command's
-  loop, never a nested or independent transaction. No new signature is added;
-  the observable interface is unchanged: `recover_startup() -> RecoveryReport`.
-- `record_operator_confirmation` is NOT a declared method and NOT a new public
-  interface. The §9.5 clearing path is the already-declared confirmation: the
-  `confirmation: OperatorConfirmation | None` parameter of
-  `Repository.mark_worker_stopped` (`contracts.md` line 985). The
-  `confirmation=` path writes the `operator_confirmation` row and sets that
-  run's `worker_stopped_at_us` + `confirmed_by`/`confirmed_at_us` in one
-  `BEGIN IMMEDIATE`. Who may assert it is OPEN DECISION Q11.
-- Task 11 decides WHEN both are called; task 04 commits them. No
-  ownership-only framing may hide that these are one declared command and one
-  declared parameter. Neither may ever be described as a new method.
+Schema and migration transactions are 02's, including multi-table ones. The
+one-transaction-owner rule below concerns **entity and business mutation
+commands**, not migrations.
 
-Non-committing helpers never open a transaction and never commit: 04's private
-in-transaction insertion primitives (`_insert_revision_row`,
-`_insert_segment_rows`, `_insert_speaker_rows`) and 05's non-committing row
-builders; 03 `ArtifactService.prepare` and orphan reporting; 09 process
-adapter; 10 `render` and `prepare_exports` (write-free). This follows
-`contracts.md` §5.2 (lines 800–802): "Two layers, one owner per layer.
-`ArtifactService.prepare` (task 04) does all file work and **commits nothing**;
-`Repository` (task 02) does the only commit. Nested or independent commits are
-prohibited." (Task numbers in that quotation are §14's pre-reconciliation
-numbering; in canonical numbering the prepare layer is 03 and the sole committing
-repository layer is 04.)
+### 6.2 Committing commands (transaction implementation owner 04)
 
-## Delivery dependency between tasks 04 and 05
+Rows below are declared on `Repository` or `CatalogService` in `contracts.md` §6.
+Each is exactly one `BEGIN IMMEDIATE`, never nested, never independently committed.
 
-Task 04 owns the single atomic transaction over job/run state,
-revision/segments/speakers rows, artifact rows, pointers, `row_version` and the
-event (`contracts.md` §3.5; the SQL is not restated here). Task 04 also owns
-the minimal insertion primitives its own complete atomic commands require, as
-PRIVATE in-transaction helpers in `storage/repository.py`
-(`_insert_revision_row`, `_insert_segment_rows`, `_insert_speaker_rows`). They
-take already-validated drafts, execute INSERTs inside the caller's BEGIN
-IMMEDIATE, never open or commit a transaction, and are not public commands.
-They are required by `finalize_success` (§3.5) and `commit_edit_revision`
-(§3.4a, child revision + segment/speaker rows).
+| Write path | Content/policy owner | Orchestration owner | Acceptance evidence |
+|---|---|---|---|
+| `create_job` | 04 | 09 (`accept_job`, with `create_run`) | row and `row_version` initialised; FK to `recordings` respected |
+| `transition_job` | 04 | 09 | status, event and `row_version` in one transaction; illegal transition rejected |
+| `create_run` | 04 (gate) | 09 (`accept_job`, `retry_job`) | §3.7 point 1 predicate by reference; `worker_unconfirmed` conflict; new run row only |
+| `finish_run` | 04 | 09 | non-success terminal writes in one transaction; the success path is forbidden here (§3.5) |
+| `finalize_success` | 04 | 09 | one atomic transaction over job/run state, revision/segments/speakers, artifacts, pointers, `row_version`, event |
+| `commit_edit_revision` | 04 validates; 05 prepares the draft | 10 | in-transaction precondition enforcement; single commit |
+| `select_revision` | 04 validates; 05 prepares the draft | 10 | pointer move, `row_version`, event; one commit |
+| `attach_artifacts` | 04 | 10 | generation `max+1`, `state='published'`, one commit |
+| `claim_worker` | 04 (gate) | 09 | global §9.4 form by reference; fails closed |
+| `authorize_deletion` | 04 (gate) | 09 (`delete_job`) | §3.7 per-job predicate false before the tombstone |
+| `mark_worker_stopped` | 04 | 09 (cancel path), 11 (recovery) | per-run `worker_stopped_at_us`; never bulk-set |
+| `mark_worker_stopped(..., confirmation=)` | 04 | 11 | audit row and the run's proof in one transaction; gated by Q11 |
+| `set_group` | 04 | 08 (`CatalogService`) | `group_id` set or cleared; never relocates artifacts |
+| `create_group` (via `CatalogService.create_group`) | 04 | 08 | group row; unique name constraint |
+| `delete_group` (via `CatalogService.delete_group`) | 04 | 08 | refused while referenced (`ON DELETE RESTRICT`, `records.md` §1) |
+| `upsert_dictionary` (via `CatalogService.upsert_dictionary`) | 04 persistence; 05 precedence policy | 08 | §11 partial unique indexes enforced; one commit |
+| recovery closure, inside declared `JobService.recover_startup()` | 11 decides; 04 writes | 11 | one transaction per open run, appends `run_recovered` (§8) |
+| `delete_job` cleanup completion and final metadata removal | 04 | 09 (`delete_job`, `run_cleanup`) | tombstone, then committed removal metadata; files cleaned after the commit, never before (§4.2) |
 
-Task 05 owns the LATER domain behavior that is not required for 04's commands
-to be complete and testable: speaker rename/merge semantics, dictionary scope
-repositories, the caller-facing three-state `stale_revision` /
-`expected_current_revision` verdict FUNCTIONS (pure, non-writing, returning
-`UNSET` / explicit `None` / id verdicts), richer/standalone revision construction
-used by task 10's integration, and reuse/extension of 04's primitives.
+`rename_speaker` and `merge_speakers` are transcript-service actions whose row
+policy is 05's; they write through exactly one of 04's §3.4a committing commands
+and open no transaction of their own.
 
-The precondition split is what keeps this edge one-way and each task independently
-acceptable: task 04 ENFORCES an injected expectation inside its own
-`BEGIN IMMEDIATE` (rejecting a stale update with `Conflict{code:'stale_revision',
-current}`), so `commit_edit_revision` is atomic and testable with a supplied
-expectation; task 05 OWNS the verdict functions and the three-state contract a
-caller uses to compute that expectation before opening the transaction. 04 takes
-the expectation as an argument and never imports 05.
+### 6.3 Read paths (not writes; listed to prevent misclassification)
 
-The previous wording of this section — task 04 obtaining revision/segment/
-speaker rows "by calling task 05's non-committing builders/inserters" while
-task 05 depends on task 04 — described a DELIVERY CYCLE: 04 could not be
-accepted before 05, and 05 could not be accepted before 04. That wording is
-withdrawn. The edge is 04 → 05 (05 depends on 04): 05 consumes 04's primitive
-interface; 04 does not consume 05. The graph is acyclic and each task is
-independently acceptable in dependency order.
+`get_job`, `list_jobs`, `get_transcript`, `list_segments`, `resolve_artifact`
+(§5.5 total order), `resolve_dictionary`, `inspect_legacy` dry-run, and the 06 scan
+report. These commit nothing and are not transaction entry points.
+`resolve_artifact` is a query despite living on `Repository`.
 
-The historical transcript exclusion on task 04 is narrowed to transcript domain
-logic only: 04 must not implement transcript construction POLICY — which rows a
-revision/merge/rename should produce, edit-precondition semantics, or speaker
-merge/rename semantics. It does own the mechanical insertion primitives that
-write already-validated drafts inside its own BEGIN IMMEDIATE. Where
-`contracts.md`
-§3.5 names tasks under §14's old numbering, this matrix's assignment (04 owns
-the transaction and the insertion primitives; 05 owns the later domain behavior)
-governs ownership.
+### 6.4 Internal helpers (never public commands)
 
-## Process lifecycle ownership
+Private and non-committing, called only inside an owning command's transaction:
+04's `_insert_revision_row`, `_insert_segment_rows`, `_insert_speaker_rows`,
+`_insert_group_row`, `_insert_dictionary_rows`, and `_close_interrupted_run` (§8).
+They take already-validated input, execute inside the caller's `BEGIN IMMEDIATE`,
+never open or commit, and are **not stable cross-task interfaces**. 05's row
+builders are likewise non-committing and reachable only through 04's commands.
 
-- Task 09 owns spawn, PID recording, reap, probe and the OS-level tests that
-  assert real process behavior.
-- Task 11 owns recovery policy and consumes 09's probe interface; it does not
-  implement OS probing.
-- Task 04 owns the database gate that calls an injected probe interface.
-- Database/repository tests may use a fake probe and MUST NOT claim to validate
-  OS process lifecycle. Only task 09's tests may make that claim.
+### 6.5 Transaction-ownership summary
 
-## Dependency graph
+Every committing command in §6.2 has exactly one transaction implementation
+owner, 04, except the foundation migration writes in §6.1, which are 02's. No
+command has committing implementations in two different tasks, and no task other
+than 02 and 04 opens a transaction. 03, 05, 06, 07, 08, 09, 10 and 11 orchestrate,
+prepare, or decide; they do not commit.
+
+## 7. Task 04 validation boundary
+
+Task 04 implements **all validation its commands require to be complete and
+independently testable**. `records.md` already declares the inputs it validates
+against; no new type, callback, or verdict parameter is introduced.
+
+- `row_version` and the three-state pointer precondition, using the declared
+  `VersionPrecondition` and `RevisionPrecondition`, distinguishing omitted
+  (`UNSET`), explicit `None`, and a revision id. These are **expectations supplied
+  by the caller** — `EditRevision` and `SelectRevision` already carry them — not
+  verdicts computed before the transaction.
+- Conflict behaviour: `Conflict{code:'stale_revision', current}` for a stale
+  pointer expectation and `Conflict{code:'version_mismatch', current}` for a stale
+  `row_version`, as declared.
+- Ownership checks (artifact, row, job and group ownership;
+  `artifact_target_mismatch`).
+- Terminal-run requirements for success finalization (§3.5).
+- Parent ordering and acyclicity, and the timing and segment invariants of
+  `records.md`.
+- Transactional rechecking against current state inside the same
+  `BEGIN IMMEDIATE`, never re-basing a stale expectation on fresher values.
+
+Task 05 does **not** own precondition verdicts, a three-state contract, or any
+validation hook. Revision 2's "precondition verdict functions" split is
+**withdrawn**: it invented a task-05 surface that `records.md` does not declare,
+and it made 04 depend on 05. 05 owns later content construction and
+transformation — speaker rename/merge semantics, text and edit draft preparation,
+dictionary precedence, richer revision construction — and calls 04's complete
+commands.
+
+## 8. Recovery and operator confirmation: interface status and boundary
+
+Neither path is a new public interface. `close_interrupted_run` and
+`record_operator_confirmation` are **not declared methods**; grep over
+`contracts.md` finds no such declarations. Where revision 2's brief and matrix used
+those names, they were misdescriptions and are withdrawn, not added.
+
+- **Recovery.** Declared public interface:
+  `JobService.recover_startup() -> RecoveryReport` (`contracts.md` §6). Behavior is
+  fixed by §9.3: one `BEGIN IMMEDIATE` per open run, appending `run_recovered`.
+  - **11** computes the decision — which runs are open, which are closable, the
+    terminal outcome, and the moment to act — against 09's probe interface and a
+    controllable fake. 11 owns `recover_startup`'s orchestration and its tests, and
+    opens no transaction.
+  - **04** implements the per-run transaction-writing portion as the **internal
+    helper `_close_interrupted_run`** in `storage/repository.py`. It is a
+    design-time *internal implementation choice*, proposed here, and **not** a
+    declared interface. It takes the run id, the decided outcome and the
+    `run_recovered` event draft; it opens its own `BEGIN IMMEDIATE` for that single
+    run and performs no file or process work.
+  - **04 remains independently acceptable before 11 exists** because the helper is
+    exercised directly in 04's tests against synthetic open-run rows, asserting one
+    commit per run and the appended `run_recovered` event. 11's later tests assert
+    the decision that selects which runs to pass in.
+  - External process actions (terminate, `waitpid`, probe) happen **outside** the
+    database transaction, before it: 09 performs them, 11 sequences them, and only
+    a proven-dead result reaches the committing helper.
+- **Operator confirmation.** The §9.5 clearing path is the **already-declared
+  keyword parameter** `confirmation: OperatorConfirmation | None = None` on
+  `Repository.mark_worker_stopped` (`contracts.md` §6). 11 decides *when* to call
+  it, 04 commits it, and **Q11** decides *who may assert it*.
+- **Field mapping.** No schema field is added. The declared `OperatorConfirmation`
+  record carries `confirmed_by` and `confirmed_at_us`; it is written to the
+  `operator_confirmation` audit table as that table's declared columns `actor` and
+  `asserted_at_us`, alongside `run_id`, `kind='worker_stopped'` and the optional
+  `note`. The **only** `runs`-column updates are the run's `worker_stopped_at_us`,
+  its `ended_at_us` and its terminal `status`. `runs` has no `confirmed_by` or
+  `confirmed_at_us` column, and none is added. §13 records the baseline wording
+  that made this ambiguous.
+
+## 9. Process lifecycle ownership
+
+- **09** owns spawn, PID recording, `waitpid`/reap and probe
+  (`kill(pid,0)`/process-table) behaviour, and the adapter tests that exercise real
+  OS processes. Those tests may claim OS process-lifecycle validation.
+- **Later integration tests may also exercise real processes.** No rule reserves
+  that claim to 09 alone. The rule is only that a test must not be presented as OS
+  evidence when it used a fake probe.
+- **11** owns recovery policy and consumes 09's probe interface; it implements no
+  OS probing and makes no OS claim for its policy tests.
+- **04** owns the database gate, which calls an **injected** probe interface. Gate
+  tests use a fake probe and **must not be described as OS process-lifecycle
+  evidence**.
+- 02's schema tests assert no OS behaviour at all.
+
+## 10. Delivery dependency: 04 before 05
+
+Task 04 owns the single atomic transaction and every committing command (§6.2).
+Task 05 owns later content and policy (§5). The edge is **04 → 05** and only that
+way: 05 imports 04's declared commands; 04 imports nothing from 05 and takes
+expectations, drafts and content as arguments or already-validated inputs.
+
+04 is acceptable first because its commands are complete with 02's declarations
+alone: it validates expectations itself (§7) and writes already-validated drafts
+through its own private primitives (§6.4). 05 is acceptable second because its
+policy is observable through 04's declared commands.
+
+The earlier 03 → 04 edge is removed by §4, and revision 1's 05 → 04 edge stays
+withdrawn, so neither task waits on a dependent.
+
+## 11. Dependency graph
 
 ```
-02 -> 03, 06, 08
-03 -> 04        (04 also depends on 02)
-04 -> 05, 08
-06 -> 07        (07 also needs 02, 04)
-04, 08 -> 09
-05, 09 -> 10
-04, 09 -> 11
+02 -> 03, 04, 06, 08
+03 -> 09, 10
+04 -> 05, 07, 08, 09, 11
+06 -> 07
+09 -> 10, 11
 02..11 -> 12
 ```
 
-Acyclicity check — walking every edge (dependency → dependent): 02→03, 02→06,
-02→04, 02→08, 03→04, 04→05, 04→08, 04→07, 06→07, 04→09, 08→09, 05→10, 09→10,
-04→11, 09→11, and every task 02..11 → 12. The ordering 02, 03, 06, 04, 05, 08,
-07, 09, 10, 11, 12 places every edge forward (each dependency appears before its
-dependent in that ordering), so no edge can close a cycle. The graph is acyclic.
-Task 12 is terminal and lists no `Blocks:` successors; its inbound edges are
-recorded once, in its own `Depends on:` line, not repeated in every brief.
+Every edge, dependency → dependent: 02→03, 02→04, 02→06, 02→08, 03→07, 03→09,
+03→10, 04→05, 04→07, 04→08, 04→09, 04→11, 06→07, 09→10, 09→11, and each of
+02…11→12. Valid ordering: **02, 03, 04, 06, 08, 05, 07, 09, 10, 11, 12** — every
+edge points forward, so the graph is acyclic.
 
-Prerequisite edges recorded explicitly: the only 04/05 edge is 04 → 05. Task 05
-reuses task 04's private in-transaction primitives `_insert_revision_row`,
-`_insert_segment_rows` and `_insert_speaker_rows` (they never open or commit a
-transaction, and 04 consumes nothing from 05). The earlier draft wording, in
-which 04 called 05's builders/inserters while 05 depended on 04, described a
-delivery cycle and is withdrawn; with that reverse edge removed, the ordering
-proof above is unchanged and remains valid.
+Acyclicity is necessary but not sufficient. The real prerequisite check — "what
+types, modules, helpers and behaviour must already exist for this task's
+acceptance tests to pass?" — is in §12.
 
-## Preserved boundaries
+## 12. Real delivery prerequisites per task
 
-These boundaries must survive verbatim elsewhere and are never re-stated or
-re-derived in a brief:
+| Task | Must already exist for its acceptance tests to pass |
+|---|---|
+| 02 | merged contracts; `records.md` declaration text. Nothing else. |
+| 03 | 02's schema and the `PreparedArtifact` declaration, imported. |
+| 04 | 02's schema plus every record and exception it returns or raises, imported. Nothing from 03 or 05. |
+| 05 | 04's declared committing commands and 02's declarations. |
+| 06 | 02's legacy record declarations. |
+| 07 | 04's committing commands, 06's scan output, 02's declarations. |
+| 08 | 04's group and dictionary committing commands. |
+| 09 | 04's job/run commands, 03's `prepare`, 08's seam. |
+| 10 | 04's commands, 05's policy, 09's routes and pipeline, 03's publication. |
+| 11 | 04's declared `JobService`/`Repository` commands, including the per-run recovery transaction that lives inside `recover_startup()` (04's internal helper; 11 does not call it directly), and 09's probe interface. |
+| 12 | 02–11 complete. |
 
-- The §3.7 "may still write" predicate and the §9.4 global claim gate: briefs
-  and the matrix must REFERENCE these sections. Never reproduce a competing
-  formula, never simplify to `current_run_id` or latest-run, never drop the
-  open-run or non-queued terms. The canonical form lives only in
-  `contracts.md` §3.7 (lines 484–549). The open-run and non-queued terms of the
-  claim gate must never be simplified or re-derived in a brief.
-- Split plaintext/timed authorities: preserved; no claim of segment-level
-  correspondence between edited plaintext and preserved timings.
-- No-clobber publication: staging → O_EXCL → fsync → no-clobber move.
+No task's acceptance requires a deliverable owned by a task it does not depend on.
+In particular 04 requires nothing from 03, 05 or 09; 05 requires nothing from 06,
+07, 08, 09 or 10; and 11 requires nothing from 05, 06, 07, 08, 10 or 12.
+
+## 13. Preserved boundaries
+
+These survive unchanged and are referenced, never re-derived, in any brief:
+
+- The §3.7 "may still write" predicate and the §9.4 global claim gate: **by
+  section only**. No competing formula, no simplification to `current_run_id` or
+  latest-run, and the open-run and non-queued/terminal-unconfirmed terms are never
+  dropped.
+- Split plaintext and timed authorities (`jobs.current_revision_id` vs
+  `jobs.timed_revision_id`); no claim of segment-level correspondence.
+- Caller-captured preconditions: every command's expectations come from the read
+  that motivated the action and are never re-based.
+- Atomic success finalization (§3.5).
+- No-clobber publication: staging → `O_EXCL` → `fsync` → no-clobber move.
 - Report-only orphans: leftovers are reported and reconciled, never deleted.
 - No deletion authority derived from supersession (Q9): promotion authorizes
   nothing.
-- Caller preconditions: every command's preconditions are stated by its caller.
-- Every brief must keep an explicit "Open decisions affecting this task" line
-  naming the real gates: Q1, Q2 (policy change only), Q3/Q4, Q5, Q6, Q7, Q9
-  retention, Q10, Q11.
+- Filesystem writes and database writes are distinct: export preparation may
+  produce bytes while writing no rows or pointers; only 04 commits.
+- Two layers, one owner per layer (§5.2): `prepare` commits nothing; `Repository`
+  is the only commit; nested or independent commits are prohibited.
+- No record shape, signature, error code, column set, schema semantic or policy is
+  altered by this revision to make ownership fit.
 
-## Open decisions and their gates
+**Baseline ambiguity flags — clarification subject to approval, not decided here.**
+`contracts.md` §9.4 (the Writes cell of the operator-confirmation row) and §3.4's
+`mark_worker_stopped` prose both say the confirmation sets `confirmed_by` /
+`confirmed_at_us` **on the run**. `records.md` declares those fields on
+`OperatorConfirmation` and gives `runs` no such columns. §8 above states the mapping
+the declarations actually support. Rewording those two baseline sentences would be
+a **behavioral clarification, not a renumbering**, and is left for explicit
+approval.
 
-| Decision | What it blocks |
-|---|---|
-| Q1 — conflicting legacy TXT/JSON/SRT authority | Policy for setting a current revision on conflicting imports; blocks 12 (cutover). The importer preserves and reports all until decided. |
-| Q2 — text-only vs structured editor after cutover | Blocks only the §10.1 policy change, not the migration. Any change to that policy is blocked on this decision and must be announced. |
-| Q3/Q4 — max audio size / retention period; deployment storage roots | Affects staging, artifact limits, job-event retention, and root mapping in deployment. |
-| Q5 — queued-job restart policy | Until decided, running jobs become `interrupted`, queued work is reported, and §9.2 enqueue failure leaves a durable reportable job. |
-| Q6 — same-name upload and index/per-job conflict resolution | Blocks 12 (cutover); no heuristic may silently merge records. |
-| Q7 — no tested backup/restore procedure | Blocks cutover until a consistent DB + media/export snapshot and restore are validated. |
-| Q9 — retention policy for superseded artifact generations | Blocks retention execution (canonical task 12; §15's "task 11" is §14's old numbering) and any UI that offers "delete old exports". Until decided, §5.4 retains them and promotion authorizes nothing. |
-| Q10 — recording-deletion UI surface | §4.4 defines the protocol; exposure is undecided. |
-| Q11 — who may clear `cleanup_blocked` when liveness cannot be proven | Gates task 11's recovery path and §9.5's clearing path. With Q11 unresolved, recovery leaves `worker_stopped_at_us` NULL and the run stays blocked — the correct safe state, not a defect. |
+## 14. Open decisions and their gates
 
-## Evidence categories
+Every decision in `contracts.md` §15 is retained with its actual gate.
 
-The 23 tests in `tests/test_sqlite_contracts.py` and
-`tests/test_sqlite_record_declarations.py` characterize current routes and
-fixtures and materialize the record declarations. They do NOT validate this
-matrix, the dependency graph, or any task brief. Manual document checks
-(grep/read) are a separate evidence category from executable tests: they can
-confirm citations, line numbers and declared names, but passing tests cannot
-prove ownership allocations, dependency edges, or brief correctness. Evidence
-claims about this document must name which category they belong to. No tests
-were rerun for this revision.
+| Decision | What it blocks | What it does not block |
+|---|---|---|
+| Q1 — conflicting legacy TXT/JSON/SRT authority | policy for setting a current revision on conflicting imports; cutover (12) | an import that preserves and reports all candidates |
+| Q2 — text-only vs structured editor after cutover | only the §10.1 **policy change** | the migration |
+| Q3/Q4 — max audio size / retention period; deployment storage roots | staging limits, artifact limits, job-event retention, root mapping | task 02 acceptance |
+| Q5 — queued-job restart policy | how queued work is resumed | recovery reporting an interrupted run |
+| Q6 — same-name upload and index/per-job conflict resolution; import conflict policy | cutover (12); no heuristic may silently merge records | scan and report |
+| Q7 — no tested production backup/restore procedure | cutover (12) until 11 validates a consistent database plus media/export snapshot and restore | 11's drill construction |
+| Q8 — WAL validation on the real local filesystem; NFS/SMB database placement unsupported; Windows-safe publication and locking | deployment validation and cutover on a real filesystem; CI/operator validation of locking and publication | development and test work on a local temporary filesystem |
+| Q9 — retention policy for superseded artifact generations | retention **execution** (12) and any UI offering "delete old exports" | cutover work unrelated to retention, and every task's acceptance. It is **not** a cutover gate |
+| Q10 — recording-deletion UI surface | the UI surface only (§4.4 fixes the protocol) | the deletion protocol and its gates |
+| Q11 — who may clear `cleanup_blocked` when liveness cannot be proven | 11's §9.5 clearing path | recovery reaching the safe blocked state: with Q11 unresolved `worker_stopped_at_us` stays NULL and the run stays blocked, which is correct |
 
-## Synchronization
+Revision 2 wrongly made Q9 a task-12 cutover gate (it is a retention-execution
+gate) and omitted Q8. Both are corrected here. **Explicit operator approval remains
+required for cutover, independently of these questions.**
+
+## 15. Evidence categories
+
+- **Executable**: declaration materialization and the existing route/fixture
+  characterization tests. These prove the appendix's declarations materialize and
+  that current routes behave as captured. They do **not** validate this matrix, the
+  dependency graph, any task brief, or any ownership allocation.
+- **Manual document checks** (`grep`, `read`, `git diff --check`): can confirm
+  citations, section references, declared names, label consistency and table shape.
+  They cannot prove that a design is correct.
+- **Not evidence at all**: an acyclic graph, a passing declaration test, or a clean
+  diff.
+
+Claims about this document must name which category they belong to. Revision 3's
+own evidence is recorded in `docs/sqlite/reviews/ownership-reconciliation.md`.
+
+## 16. Synchronization
 
 Two ordered, separate steps — no blanket rebase advice:
 
-1. Land this reviewed documentation proposal on `feature/sqlite` first.
-2. Only after it lands and is reviewed, separately authorize
-   history-preserving task-branch updates based on the resulting integration
-   head (rebase/merge is a LATER, separately approved action).
+1. **Land this documentation proposal first**, reviewed, on `feature/sqlite`.
+2. **Then separately authorize** history-preserving task-branch updates based on
+   the resulting integration head. Rebase or merge of the task branches is a later,
+   separately approved action.
 
-No branch update is performed in this proposal.
+No branch update is performed by this proposal, and no task PR is modified.
 
-## Superseded numbering
+## 17. Superseded numbering
 
-Historical note: the task briefs on the branches were written from `c082af7`,
-before the contract rewrite. Their original numbering matches §14's table and is
-preserved in git history; those briefs are marked superseded by this matrix
-rather than rewritten, so the historical record and the canonical numbering stay
-distinguishable.
+The task briefs on the branches were written from `c082af7`, before the contract
+rewrite, and their numbering follows §14 — including §14's `03 — importer` and
+`07 — exports` rows, which do **not** match branch/PR identity (task 03 is artifact
+storage, task 07 is the importer, exports belong to task 10). That mismatch is the
+collision described in §2. Those briefs are preserved in git history and marked
+superseded rather than silently rewritten, so the historical record stays
+distinguishable from the canonical allocation in this file.

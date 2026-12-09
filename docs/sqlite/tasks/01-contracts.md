@@ -189,14 +189,12 @@ See `contracts.md` §15.
 
 ### Downstream
 
-> **Historical numbering.** The task numbers in this list are §14's
-> pre-reconciliation numbering, kept as written at merge time for review. They
-> are not the current task branches; the canonical owner/dependency mapping is
-> `docs/sqlite/ownership-matrix.md`, which supersedes this list. Read the entries
-> below as history, not as current ownership.
+> **Historical review history.** The task numbers and labels in the first list below are §14's pre-reconciliation numbering, kept as written at merge time for review. They are not the current task branches; the canonical owner/dependency mapping is `docs/sqlite/ownership-matrix.md`, which is the current ownership authority and supersedes this list. Read the first list as history, not as current ownership; the canonical list below states current assignments.
 
 "Unblocked" here means only "may begin against a declared contract", not "will
 work" — this document defines interfaces, it does not validate an implementation.
+
+**Historical §14 numbering (pre-reconciliation; review history only — superseded by the canonical mapping below; current ownership per `docs/sqlite/ownership-matrix.md`):**
 
 - **02 (schema/repository)** — may begin; this contract is its input. Owns
   `finalize_success`, the three §3.4a–c commands, `create_run`/`claim_worker`/
@@ -219,6 +217,20 @@ work" — this document defines interfaces, it does not validate an implementati
   recovery path cannot clear a liveness-unproven run.
 - **12 (cutover)** — needs everything, plus Q1/Q6/Q7 and explicit operator
   approval.
+
+**Canonical task list (current — per `docs/sqlite/ownership-matrix.md`, the current ownership authority):**
+
+- **02 (db-foundation)** — may begin; this contract is its input. Owns `storage/database.py`, `storage/schema.py`, and the `storage/records.py` / `storage/errors.py` declarations: versioned schema/migrations, connection management, the transaction primitive, and every record type declared in `records.md` §1–§6. Owns no entity or business mutation command.
+- **03 (artifact-storage)** — needs 02. `storage/paths.py`, `storage/files.py`, and `ArtifactService.prepare`: filesystem-only preparation; commits nothing; uses `PreparedArtifact` imported from 02.
+- **04 (job-repositories)** — needs 02. `storage/repository.py` and every committing command (§6, §7) with its transactional validation; the recovery per-run transaction helper (§8); the only commit owner.
+- **05 (transcript-repositories)** — needs 02, 04. Transcript content and policy: revision/merge/rename row construction, speaker rename/merge semantics, dictionary precedence per §11; non-committing row builders only.
+- **06 (legacy-scanner)** — needs 02. Read-only legacy scan/normalization/report module and `inspect_legacy` dry run; the legacy record types are imported from 02 and used only here.
+- **07 (importer)** — needs 02, 04, 06. `storage/legacy_import.py`: `import_legacy` apply with per-record checkpoints, idempotent on `(root_id, source_path, source_sha256)`, written through 04's committing repository commands; not an exports task.
+- **08 (app-storage-seam)** — needs 02, 04. Legacy-side adapter seam and `CatalogService` presentation/orchestration calling 04's committing commands; no direct SQL.
+- **09 (job-integration)** — needs 03, 04, 08. `JobService` orchestration and the runtime worker adapter (spawn, PID, reap, probe); adapter tests may claim OS process-lifecycle validation.
+- **10 (transcript-integration)** — needs 03, 05, 09. Route/API/MCP adaptation, revision selection, `ExportService.render`, `prepare_exports` (write-free) and `repair_exports` with exactly one `attach_artifacts` call per action.
+- **11 (queue-recovery)** — needs 04, 09. Durable queue; startup recovery policy — which runs to close, when, and with what outcome; one-process guard policy; operational recovery drills.
+- **12 (cutover-operations)** — needs 02–11 plus Q1, Q6, Q7 and explicit operator approval; Q8 gates real-filesystem deployment validation; Q9 gates retention execution only. Terminal.
 
 This task makes no claim of migration correctness, crash safety, process-lifecycle
 safety, filesystem durability, backup/restore validation, or deployment

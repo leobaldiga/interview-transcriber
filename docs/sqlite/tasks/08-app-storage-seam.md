@@ -9,7 +9,7 @@ Depends on: 02, 04     Blocks: 09
 
 - `storage/adapter.py`: the transitional legacy-compatibility seam that lets existing app paths read/write through the declarative storage interface while legacy files remain the authoritative data source.
 - Caller-precondition enforcement at the seam: every command's preconditions are stated by its caller and enforced at the seam boundary before the declarative interface is used (contracts.md §3.4).
-- Presence of a catalog presentation surface (`services/catalog.py`-style) consistent with legacy semantics: it reads through the seam and presents groups/dictionaries; the underlying `groups`/`deletion_log` membership repositories belong to task 04 and dictionary scope repositories to task 05. Group changes must never relocate artifacts.
+- Presence of a catalog presentation surface (`services/catalog.py`-style) consistent with legacy semantics: it reads through the seam and presents groups/dictionaries; the underlying `groups`/`deletion_log` membership repositories and the dictionary persistence commands belong to task 04 (task 05 owns dictionary precedence policy, not the writes). Group changes must never relocate artifacts.
 - Preservation of split plaintext/timed authorities through the seam (§3.6): plaintext edits and timed data remain separately served; no claim of segment-level correspondence between edited plaintext and preserved timings.
 - Preservation of no-clobber publication through the seam: staging → O_EXCL → fsync → no-clobber move, using the file primitives provided by task 03.
 - Explicit, deterministic backend/authority selection with safe legacy defaults; centralized storage-error translation that does not expose sensitive paths/content unnecessarily.
