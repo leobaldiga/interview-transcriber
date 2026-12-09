@@ -7,6 +7,21 @@ no rewritten route exists at this head. Where a rule below would change
 user-visible product policy, it is marked **OPEN DECISION** instead of being
 silently chosen.
 
+> **Ownership labels in this document are historical (§14 numbering).** Every
+> task-number reference in this file — prose, tables, owner columns, code
+> comments such as `# task 02`, and the §14 plan itself — uses the
+> pre-reconciliation numbering of §14, retained so the merged review record stays
+> intact. Canonical owner and dependency assignments, including the corrected
+> task 02 foundation-only scope, task 04's own private insertion primitives, and
+> the task 04 → task 05 edge, live in `docs/sqlite/ownership-matrix.md`, which is
+> the current ownership authority. Behavior, record shapes, signatures, schema
+> semantics, error codes, predicates and product policy in this file are
+> unaffected and remain authoritative.
+>
+> Compact mapping: §14 02 → 02+04; 03 → 07; 04 → 03; 05 → 09+11; 06 → 05+10;
+> 07 → 10; 08 → 04 (groups) + 05 (dictionaries) + 08 (catalog surface);
+> 09 → 10; 10 → 10; 11 → 12; 12 → 12.
+
 First review (findings 1–5) delivered durable deletion tombstones, immutable
 artifact destinations, composite ownership constraints, typed records, and route
 characterization. The second review found five *internal inconsistencies* between
@@ -948,7 +963,9 @@ Typed records, optionality, defaults, and versioning are in
 `docs/sqlite/records.md`; this section fixes the call surface and its owners.
 
 ```python
-class Repository:                                  # task 02 — storage/repository.py
+# Ownership labels in this block are §14's pre-reconciliation numbering
+# (historical). Canonical owners: docs/sqlite/ownership-matrix.md.
+class Repository:                                  # owner 04 — storage/repository.py (was §14 "02")
     # Reads / catalog
     def create_job(self, draft: JobDraft) -> Job: ...
     def get_job(self, public_id: str) -> Job | None: ...
@@ -987,7 +1004,7 @@ class Repository:                                  # task 02 — storage/reposit
     def set_group(self, public_id: str, group_id: str | None,
                   *, expected_version: int) -> Job: ...
 
-class JobService:                                   # task 05 — services/jobs.py
+class JobService:                                   # owners 09 (worker adapter) + 11 (recovery policy) — services/jobs.py (was §14 "05")
     def accept_job(self, draft: JobDraft, run: RunDraft) -> Job: ...     # §9.2
     def request_cancel(self, public_id: str, *, expected_version: int) -> Job: ...
     def retry_job(self, public_id: str, run: RunDraft, *,
@@ -996,7 +1013,7 @@ class JobService:                                   # task 05 — services/jobs.
     def delete_job(self, public_id: str, *, expected_version: int) -> DeletionTicket: ...
     def run_cleanup(self, limit: int = 100) -> CleanupReport: ...
 
-class ArtifactService:                              # task 04 — storage/files.py (P1/P2 only)
+class ArtifactService:                              # owner 03 — storage/files.py (P1/P2 only) (was §14 "04")
     def prepare(self, public_id: str, run_id: str, revision_id: str | None,
                 kind: ArtifactKind, data: bytes) -> PreparedArtifact: ...
         # allocates artifact id first, stages O_EXCL, fsync, no-clobber rename;
@@ -1005,7 +1022,7 @@ class ArtifactService:                              # task 04 — storage/files.
     def resolve_path(self, artifact: Artifact) -> Path: ...
     def cleanup_delete_pending(self, limit: int = 100) -> CleanupReport: ...
 
-class ExportService:                                # task 07 — services/exports.py
+class ExportService:                                # owner 10 — services/exports.py (was §14 "07")
     def render(self, revision: TranscriptRevision, kinds: tuple[ArtifactKind, ...]
                ) -> tuple[PreparedArtifact, ...]: ...
     def prepare_exports(self, public_id: str, revision_id: str,
@@ -1259,13 +1276,17 @@ attempt's unresolved worker-safety block.
 **Reconciliation of the four entry points.** All four read the same predicate and
 none of them writes another run's proof:
 
+> Ownership labels in this table are §14's pre-reconciliation numbering
+> (historical). Canonical owners: `docs/sqlite/ownership-matrix.md`. The
+> `(§14 "NN")` suffix on each row preserves the original label for review.
+
 | Entry point | Owner | Reads | Writes |
 |---|---|---|---|
-| recovery (`recover_startup`) | 05 | `worker_pid`, `cancel_requested_at_us`, probe | its own open run's status, `ended_at_us`, `worker_stopped_at_us` if proven |
-| retry (`create_run`) | 05 → `Repository` | `may_still_write(:job)` over all runs | a **new** run row only, or `Conflict{code:'worker_unconfirmed'}` |
-| worker claim (`claim_worker`) | 02/05 | `may_still_write()` **globally** + PID probe of every unresolved row | `worker_pid` on the claimed run, else fail closed with no claim |
-| deletion (`authorize_deletion`) | 02 | `may_still_write(:job)` over all runs + no open run | `deletion_state`, `deletion_log`, artifact states |
-| operator confirmation | 02, gated by **Q11** | `operator_confirmation` row | that run's `worker_stopped_at_us` with `confirmed_by`/`confirmed_at_us` |
+| recovery (`recover_startup`) | 04 commits the transaction; 11 decides timing (§14 "05") | `worker_pid`, `cancel_requested_at_us`, probe | its own open run's status, `ended_at_us`, `worker_stopped_at_us` if proven |
+| retry (`create_run`) | 04 (§14 "05 → Repository") | `may_still_write(:job)` over all runs | a **new** run row only, or `Conflict{code:'worker_unconfirmed'}` |
+| worker claim (`claim_worker`) | 04 (§14 "02/05") | `may_still_write()` **globally** + PID probe of every unresolved row | `worker_pid` on the claimed run, else fail closed with no claim |
+| deletion (`authorize_deletion`) | 04 (§14 "02") | `may_still_write(:job)` over all runs + no open run | `deletion_state`, `deletion_log`, artifact states |
+| operator confirmation | 04 — the declared `confirmation=` parameter of `mark_worker_stopped`, gated by **Q11** (§14 "02") | `operator_confirmation` row | that run's `worker_stopped_at_us` with `confirmed_by`/`confirmed_at_us` |
 
 **Runtime enforcement of the single-GPU-worker guarantee.** The one-open-run
 index is *per job*, so it says nothing about a terminal row whose writer is
@@ -1467,6 +1488,12 @@ NFS/SMB locking, disk-full, backup/restore, or any deployment regression. Those
 belong to tasks 02–04 and 11 and require the SQLite implementation to exist.
 
 ## 14. Ownership / dependency plan
+
+> **Superseded (historical review only).** This table is retained for historical
+> review at its original numbering; it is SUPERSEDED as the current ownership
+> authority by `docs/sqlite/ownership-matrix.md` because its row numbers do not
+> match the branch/PR numbering (notably its "03 — importer" and "07 — exports"
+> rows: actual task 03 is artifact storage, task 07 is the importer, exports belong to task 10).
 
 | Task | Proposed ownership and dependency |
 |---|---|

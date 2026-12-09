@@ -189,6 +189,12 @@ See `contracts.md` §15.
 
 ### Downstream
 
+> **Historical numbering.** The task numbers in this list are §14's
+> pre-reconciliation numbering, kept as written at merge time for review. They
+> are not the current task branches; the canonical owner/dependency mapping is
+> `docs/sqlite/ownership-matrix.md`, which supersedes this list. Read the entries
+> below as history, not as current ownership.
+
 "Unblocked" here means only "may begin against a declared contract", not "will
 work" — this document defines interfaces, it does not validate an implementation.
 
@@ -219,3 +225,22 @@ safety, filesystem durability, backup/restore validation, or deployment
 regression-freedom; no fault was injected and no SQLite database was created.
 The contract is review-closed at this head; the remaining gates are the product
 decisions above (Q1/Q2/Q6/Q7/Q9/Q11), not missing definitions.
+
+## Post-merge reconciliation (documentation only)
+
+The task 01 contracts in this file are unchanged and remain authoritative for
+behavior. Only ownership labels were reconciled, against the canonical matrix
+at `docs/sqlite/ownership-matrix.md`, which supersedes the §14 table in
+`docs/sqlite/contracts.md` (retained for historical review). No behavioral
+contract, record shape, signature, schema semantic or product policy was
+modified by this reconciliation; the ownership labels here reflect the merged
+contracts as of feature/sqlite @ ef1fb74.
+
+Scope of that reconciliation, stated precisely: the "Downstream" list above was
+NOT rewritten. It retains §14's pre-reconciliation numbering under an explicit
+historical banner, because those entries record what was unblocked at merge time
+and rewriting them would destroy that evidence. Current owner and dependency
+assignments — including the corrected task 02 foundation-only scope, task 04's
+own private insertion primitives, and the task 04 → task 05 edge — live in
+`docs/sqlite/ownership-matrix.md` and the reconciled task briefs. A revision
+that claims this list itself carries current ownership is incorrect.
