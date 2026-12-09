@@ -28,23 +28,13 @@ EMBEDDING_ID = "pyannote/wespeaker-voxceleb-resnet34-LM@embed-revision"
 def _snapshot(cache, identity, *, revision="main", files=None):
     repo, _, requested_revision = identity.partition("@")
     revision = requested_revision or revision
-    directory = cache / repo.rsplit("/", 1)[-1] / "refs" / revision
-    directory.mkdir(parents=True, exist_ok=True)
-    for name, content in (files or {}).items():
-        (directory / name).write_bytes(content)
-    return directory
-
-
-def _standard_hub_snapshot(cache, identity, *, files):
-    repo, _, revision = identity.partition("@")
-    revision = revision or "main"
     root = cache / f"models--{repo.replace('/', '--')}"
     commit = sha1(f"{repo}@{revision}".encode()).hexdigest()
     (root / "refs").mkdir(parents=True, exist_ok=True)
     (root / "refs" / revision).write_text(commit, encoding="utf-8")
     directory = root / "snapshots" / commit
     directory.mkdir(parents=True, exist_ok=True)
-    for name, content in files.items():
+    for name, content in (files or {}).items():
         (directory / name).write_bytes(content)
     return directory
 
@@ -163,6 +153,7 @@ def test_complete_cache_loads_all_models_locally_without_mutating_cache(
     monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
     original_config = dirs[0] / "config.yaml"
     original_config_bytes = original_config.read_bytes()
+    messages = []
     before = {
         path: hashlib.sha256(path.read_bytes()).digest()
         for directory in dirs
@@ -170,7 +161,7 @@ def test_complete_cache_loads_all_models_locally_without_mutating_cache(
     }
 
     loaded = artifacts.load_pyannote_pipeline(
-        _NetworkTrapPipeline, use_auth_token="secret-token"
+        _NetworkTrapPipeline, use_auth_token="secret-token", log=messages.append
     )
 
     assert loaded is _NetworkTrapPipeline.returned
@@ -179,6 +170,11 @@ def test_complete_cache_loads_all_models_locally_without_mutating_cache(
     assert token == "secret-token"
     assert str(derived_config).endswith("/config.yaml")
     assert _NetworkTrapPipeline.network_calls == []
+    assert len(messages) == 1
+    assert "pyannote/speaker-diarization-3.1" in messages[0]
+    assert "pyannote/segmentation-3.0@seg-revision" in messages[0]
+    assert "pyannote/wespeaker-voxceleb-resnet34-LM@embed-revision" in messages[0]
+    assert "secret-token" not in messages[0]
     assert original_config.read_bytes() == original_config_bytes
     assert before == {
         path: hashlib.sha256(path.read_bytes()).digest()
@@ -207,8 +203,8 @@ def test_complete_cache_loads_all_models_locally_without_mutating_cache(
 
 def test_missing_nested_model_fails_promptly_when_offline(monkeypatch, tmp_path):
     cache = tmp_path / "pyannote-cache"
-    _complete_cache(cache)
-    (cache / "wespeaker-voxceleb-resnet34-LM" / "refs" / "embed-revision" / "pytorch_model.bin").unlink()
+    _, _, embedding_dir = _complete_cache(cache)
+    (embedding_dir / "pytorch_model.bin").unlink()
     monkeypatch.setenv("PYANNOTE_CACHE", str(cache))
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")
 
@@ -223,9 +219,9 @@ def test_genuine_cache_miss_preserves_requested_revision_and_online_acquisition(
     monkeypatch, tmp_path
 ):
     cache = tmp_path / "pyannote-cache"
-    _complete_cache(cache, pipeline_revision="release-2")
+    _, segmentation_dir, _ = _complete_cache(cache, pipeline_revision="release-2")
     # Remove a required nested artifact to create a genuine cache miss.
-    (cache / "segmentation-3.0" / "refs" / "seg-revision" / "pytorch_model.bin").unlink()
+    (segmentation_dir / "pytorch_model.bin").unlink()
     monkeypatch.setenv("PYANNOTE_CACHE", str(cache))
     monkeypatch.setenv("HF_HUB_OFFLINE", "0")
     messages = []
@@ -244,27 +240,52 @@ def test_genuine_cache_miss_preserves_requested_revision_and_online_acquisition(
     assert "cache miss" in messages[0] and "online Hub resolution" in messages[0]
 
 
-def test_standard_huggingface_cache_layout_resolves_revision_refs(tmp_path):
-    legacy_dirs = _complete_cache(tmp_path / "legacy")
-    cache = tmp_path / "huggingface"
-    for identity, directory in zip(
-        (PIPELINE_ID, SEGMENTATION_ID, EMBEDDING_ID), legacy_dirs
-    ):
-        _standard_hub_snapshot(
-            cache,
-            identity,
-            files={path.name: path.read_bytes() for path in directory.iterdir()},
-        )
+def test_cache_lookup_never_uses_another_owners_basename(monkeypatch, tmp_path):
+    cache = tmp_path / "pyannote-cache"
+    pipeline_dir, _, _ = _complete_cache(cache)
+    config_path = pipeline_dir / "config.yaml"
+    config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    config["pipeline"]["params"]["embedding"] = "organization-b/embedding@embed-revision"
+    config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    other_owner = cache / "embedding" / "refs" / "embed-revision"
+    other_owner.mkdir(parents=True)
+    (other_owner / "config.yaml").write_text("architecture: embedding\n", encoding="utf-8")
+    (other_owner / "pytorch_model.bin").write_bytes(b"other owner's checkpoint")
+    monkeypatch.setenv("HF_HUB_OFFLINE", "0")
 
     plan = artifacts.plan_pyannote_pipeline(cache_dir=cache)
 
-    assert plan.is_local
-    assert all(dependency.checkpoint.is_file() for dependency in plan.dependencies)
+    assert not plan.is_local
+    assert "organization-b/embedding" in plan.miss_reason
+
+
+@pytest.mark.parametrize(
+    "embedding",
+    [
+        "speechbrain/spkrec-ecapa-voxceleb",
+        "nvidia/speakerverification_en_titanet_large",
+        "hbredin/wespeaker-voxceleb-resnet34-LM",
+    ],
+)
+def test_non_pyannote_embedding_backends_are_explicitly_unsupported(
+    tmp_path, embedding
+):
+    cache = tmp_path / "pyannote-cache"
+    pipeline_dir, _, _ = _complete_cache(cache)
+    config_path = pipeline_dir / "config.yaml"
+    config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    config["pipeline"]["params"]["embedding"] = embedding
+    config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
+
+    with pytest.raises(
+        artifacts.PyannoteArtifactError, match="PYANNOTE_PIPELINE_UNSUPPORTED"
+    ):
+        artifacts.plan_pyannote_pipeline(cache_dir=cache)
 
 
 def test_explicit_revisions_are_used_for_each_cached_snapshot(tmp_path):
     cache = tmp_path / "pyannote-cache"
-    _complete_cache(cache, pipeline_revision="release-2")
+    pipeline_dir, _, _ = _complete_cache(cache, pipeline_revision="release-2")
 
     plan = artifacts.plan_pyannote_pipeline(
         f"{PIPELINE_ID}@release-2", cache_dir=cache
@@ -272,6 +293,7 @@ def test_explicit_revisions_are_used_for_each_cached_snapshot(tmp_path):
 
     assert plan.is_local
     assert plan.revision == "release-2"
+    assert plan.local_config == (pipeline_dir / "config.yaml").resolve()
     assert [
         (dependency.identity, dependency.revision) for dependency in plan.dependencies
     ] == [(SEGMENTATION_ID, "seg-revision"), (EMBEDDING_ID, "embed-revision")]

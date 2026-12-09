@@ -111,72 +111,64 @@ def _inside(path: Path, root: Path) -> bool:
 
 
 def _snapshot(cache_dir: Path, repo: str, revision: str) -> Optional[Path]:
-    repo_name = repo.rsplit("/", 1)[-1]
-    roots = (
-        cache_dir / f"models--{repo.replace('/', '--')}",
-        cache_dir / repo,
-        cache_dir / repo_name,
-    )
-    for root in roots:
-        try:
-            resolved_root = root.resolve(strict=True)
-        except FileNotFoundError:
-            continue
-        except OSError as exc:
-            raise PyannoteArtifactError(
-                "PYANNOTE_ARTIFACT_UNREADABLE",
-                f"cannot inspect cache directory {root}: {exc}",
-            ) from exc
-        if not resolved_root.is_dir() or not _inside(resolved_root, cache_dir):
-            continue
+    root = cache_dir / f"models--{repo.replace('/', '--')}"
+    try:
+        resolved_root = root.resolve(strict=True)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise PyannoteArtifactError(
+            "PYANNOTE_ARTIFACT_UNREADABLE",
+            f"cannot inspect cache directory {root}: {exc}",
+        ) from exc
+    if not resolved_root.is_dir() or not _inside(resolved_root, cache_dir):
+        return None
 
-        ref = root / "refs" / Path(*revision.split("/"))
-        try:
-            resolved_ref = ref.resolve(strict=True)
-            if resolved_ref.is_dir():
-                candidate = resolved_ref
-            elif resolved_ref.is_file():
-                commit = resolved_ref.read_text(encoding="utf-8").strip()
-                if len(commit) != 40 or any(
-                    char not in "0123456789abcdef" for char in commit
-                ):
-                    raise PyannoteArtifactError(
-                        "PYANNOTE_ARTIFACT_INVALID",
-                        f"cached revision pointer is invalid: {resolved_ref}",
-                    )
-                candidate = (root / "snapshots" / commit).resolve(strict=True)
-            else:
-                candidate = None
-        except FileNotFoundError:
-            candidate = None
-        except OSError as exc:
-            raise PyannoteArtifactError(
-                "PYANNOTE_ARTIFACT_UNREADABLE",
-                f"cannot resolve cached revision {repo}@{revision}: {exc}",
-            ) from exc
-
-        if candidate is not None:
-            if not _inside(candidate, cache_dir):
+    ref = root / "refs" / Path(*revision.split("/"))
+    try:
+        resolved_ref = ref.resolve(strict=True)
+        if resolved_ref.is_dir():
+            candidate = resolved_ref
+        elif resolved_ref.is_file():
+            commit = resolved_ref.read_text(encoding="utf-8").strip()
+            if len(commit) != 40 or any(char not in "0123456789abcdef" for char in commit):
                 raise PyannoteArtifactError(
                     "PYANNOTE_ARTIFACT_INVALID",
-                    f"cached revision {repo}@{revision} resolves outside {cache_dir}",
+                    f"cached revision pointer is invalid: {resolved_ref}",
                 )
-            if candidate.is_dir():
-                return candidate
+            candidate = (root / "snapshots" / commit).resolve(strict=True)
+        else:
+            candidate = None
+    except FileNotFoundError:
+        candidate = None
+    except OSError as exc:
+        raise PyannoteArtifactError(
+            "PYANNOTE_ARTIFACT_UNREADABLE",
+            f"cannot resolve cached revision {repo}@{revision}: {exc}",
+        ) from exc
 
-        # A commit hash can address a snapshot without a refs/<revision> entry.
-        if len(revision) == 40 and all(c in "0123456789abcdef" for c in revision):
-            try:
-                candidate = (root / "snapshots" / revision).resolve(strict=True)
-            except FileNotFoundError:
-                continue
-            except OSError as exc:
-                raise PyannoteArtifactError(
-                    "PYANNOTE_ARTIFACT_UNREADABLE",
-                    f"cannot inspect cached snapshot {repo}@{revision}: {exc}",
-                ) from exc
-            if candidate.is_dir() and _inside(candidate, cache_dir):
-                return candidate
+    if candidate is not None:
+        if not _inside(candidate, cache_dir):
+            raise PyannoteArtifactError(
+                "PYANNOTE_ARTIFACT_INVALID",
+                f"cached revision {repo}@{revision} resolves outside {cache_dir}",
+            )
+        if candidate.is_dir():
+            return candidate
+
+    # A commit hash can address a snapshot without a refs/<revision> entry.
+    if len(revision) == 40 and all(c in "0123456789abcdef" for c in revision):
+        try:
+            candidate = (root / "snapshots" / revision).resolve(strict=True)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise PyannoteArtifactError(
+                "PYANNOTE_ARTIFACT_UNREADABLE",
+                f"cannot inspect cached snapshot {repo}@{revision}: {exc}",
+            ) from exc
+        if candidate.is_dir() and _inside(candidate, cache_dir):
+            return candidate
 
     return None
 
@@ -326,6 +318,16 @@ def plan_pyannote_pipeline(
                 "PYANNOTE_PIPELINE_UNSUPPORTED",
                 f"pipeline {key} must be a Hugging Face model id string",
             )
+        lowered_identity = identity.lower()
+        if "pyannote" not in lowered_identity and any(
+            backend in lowered_identity
+            for backend in ("speechbrain", "nvidia", "wespeaker")
+        ):
+            raise PyannoteArtifactError(
+                "PYANNOTE_PIPELINE_UNSUPPORTED",
+                f"{key} dependency {identity!r} selects a non-pyannote embedding "
+                "backend in pyannote.audio 3.3.2; local checkpoint rewriting is unsupported",
+            )
         model_repo, model_revision = _revision_and_repo(identity)
         model_dir = _snapshot(cache_dir, model_repo, model_revision)
         if model_dir is None:
@@ -419,6 +421,20 @@ def load_pyannote_pipeline(
         report(message)
         # Preserve acquisition for genuine misses. Constructor failures are not retried.
         return pipeline_class.from_pretrained(source, use_auth_token=use_auth_token)
+
+    report = log or (
+        lambda text: print(
+            f"[pyannote_artifacts] {text}", file=sys.stderr, flush=True
+        )
+    )
+    dependencies = "; ".join(
+        f"{key}={dependency.identity} (revision {dependency.revision})"
+        for key, dependency in zip(MODEL_PARAMS, plan.dependencies)
+    )
+    report(
+        f"cache hit: {plan.source} (revision {plan.revision}); {dependencies}; "
+        f"using local artifacts from {plan.cache_dir}"
+    )
 
     _verify_unchanged(plan)
     config = copy.deepcopy(plan.config)
