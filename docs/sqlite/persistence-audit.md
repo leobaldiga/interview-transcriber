@@ -118,9 +118,10 @@ statements that contradicted each other.
   marks superseded artifacts `delete_pending`; it authorizes nothing. Superseded
   exports are retained while Q9 is unresolved, resolution is deterministic
   (`generation DESC, created_at_us DESC, id DESC`), and a selected historical
-  revision with missing exports is regenerated from immutable revision data via
-  `ensure_exports`, conditional on the pointer not moving. Genuinely unreferenced
-  leftovers stay report-only.
+  revision with missing exports is regenerated from immutable revision data by
+  `ExportService.prepare_exports` (write-free) followed by one
+  `Repository.select_revision`, conditional on the pointer not moving. Genuinely
+  unreferenced leftovers stay report-only.
 
 Ten design walkthroughs (first success, stale edit, plaintext save + timed
 retrieval, queued-cancel crash, active-cancel crash, partial publication/failed
@@ -176,6 +177,58 @@ not fault-injection results.
   longer claims a `revision_id` field that the characterized words fixture does not
   contain — that is recorded as a separate, unapproved additive API proposal.
 
+## Fourth contract-review revisions (findings 1–4)
+
+- **Declarations are materializable, and that is now checked (§`records.md`, new
+  `tests/test_sqlite_record_declarations.py`).** `FinalizeSuccess` declared the
+  required `expected_version` after the defaulted `observed_compute_json`, so the
+  ordinary dataclass raised `TypeError: non-default argument follows default
+  argument` — it could not be constructed as written. Fixed by ordering, not by
+  keyword-only dataclasses: the file's documented format is now explicit ("these
+  blocks are the concatenation of `storage/records.py`, header first"), and the
+  new test materializes all 8 blocks as one module, resolves every annotation with
+  `typing.get_type_hints` (so a reference to an undeclared type fails rather than
+  hiding behind `from __future__ import annotations`), and constructs every one of
+  the 48 records from its required fields. `expected_version` is still mandatory
+  and asserted to be the last required field.
+- **Repair and historical selection are separate service paths (§3.4b, §5.5, §6,
+  W7, W9).** `ensure_exports(public_id, revision_id, role, kinds)` meant two
+  different things with identical arguments: W7 repaired *and* selected, W9
+  repaired without selecting. Replaced by `ExportService.prepare_exports`
+  (read/render/prepare only — no row, no pointer, returns `PreparedExports` with
+  the observed pointer/version, empty `prepared` when nothing was missing) and
+  `ExportService.repair_exports` (prepare + exactly one `attach_artifacts`).
+  Selection is `TranscriptService.select_revision`, which now takes
+  `prepared_artifacts` and is the only place a pointer moves; the caller's
+  `expected_current_revision_id`/`expected_version` are preserved, never re-based
+  from freshly observed values, and a race surfaces as `stale_job`/
+  `stale_revision`. Selection never calls a repair helper that commits first.
+- **Run-audio repair is explicitly out of scope (§3.4c, `records.md`).**
+  `ArtifactAttachment` accepted `role='run_audio'` while demanding
+  `revision_id`/`expected_revision_id` — a precondition no audio row can satisfy,
+  since audio has no revision pointer. Fixed by type, not by prose: a new
+  `AttachmentRole = Literal['current_text','timed']` is the attachment surface,
+  `ArtifactRole` (including `run_audio`) remains the *resolution* role for reads,
+  `role='run_audio'` is a `ValidationError` in `attach_artifacts`, and
+  `PreparedArtifact.revision_id` is `str | None` with `None` → SQL `NULL`. The
+  schema CHECK was tightened to `(kind='audio_conversion') = (revision_id IS
+  NULL)`, so audio cannot masquerade as revision-targeted. Audio rows are attached
+  by `finalize_success`, i.e. by the run lifecycle that produces them; no
+  converted-audio repair feature was invented to justify the interface.
+- **Missing boundary types defined; one code per condition (§`records.md` 6.1–6.2,
+  §3.7).** `WorkerProbe`, `WorkerClaim`, `RecoveryReport` and
+  `OperatorConfirmation` were named in "exact" signatures but declared nowhere;
+  all four are now typed cross-task records owned behaviourally by task 05.
+  Error codes are now stable and distinct: `worker_unconfirmed` is the single
+  code for "the may-still-write predicate blocks this, liveness unproven"
+  (`create_run`, `authorize_deletion`, inconclusive claim probe), while
+  `worker_still_running` is reserved for the claim path's *positive* PID evidence
+  of a live writer. The retry row, transition matrix, §3.7 and W8 previously mixed
+  the two; they now agree. The implementation-stage worker-safety test list was
+  extended to open-run global blocking, terminal-unconfirmed blocking, fail-closed
+  claim/spawn/PID crash windows, provenance-based import exclusion, and
+  newer-run-cannot-hide-older-run.
+
 ## Current validation and limitations
 
 - Focused source inspection completed for app persistence/API code, worker IPC,
@@ -186,9 +239,13 @@ not fault-injection results.
   0.165.2, from the repository virtualenv, for this revision:
   `.venv/bin/python -m pytest tests/test_sqlite_contracts.py -v` → **8 passed,
   0 failed, 0 skipped** (0.23s), 3 warnings.
+- Declaration validation, a separate evidence category (it imports no application
+  module, opens no database and writes nothing):
+  `.venv/bin/python -m pytest tests/test_sqlite_record_declarations.py -q` →
+  **11 passed, 0 failed, 0 skipped** (0.03s), 0 warnings.
 - Full existing suite, same interpreter and environment:
-  `.venv/bin/python -m pytest tests/ -q` → **261 passed, 0 failed, 0 skipped,
-  0 errors** (4.02s), 4 warnings.
+  `.venv/bin/python -m pytest tests/ -q` → **272 passed, 0 failed, 0 skipped,
+  0 errors** (3.78s), 4 warnings.
 - Warnings are all pre-existing and unrelated to this change: `app.py:411` and
   `fastapi/applications.py` `on_event` deprecations, a `starlette.testclient`
   `httpx2` deprecation, and a `pydantic_settings` incomplete-field-definition
@@ -213,12 +270,21 @@ not fault-injection results.
   and `app.UPLOAD_DIR` are redirected to a temporary root before the test
   client's startup event runs, so no real jobs index is read or rewritten and no
   repository `outputs/` pollution appears after a run.
-- **No new base-branch baseline was captured in this revision.** The comparison
-  point remains the earlier measurement on `feature/sqlite` (`c082af7`):
-  253 passed with the venv symlinked (252 passed, 1 skipped without it, the skip
-  being `tests/test_app_compute.py:344: no worker interpreter in sandbox`). This
-  revision did not re-run that checkout, so it is cited as prior evidence, not
-  as a fresh measurement.
+- **A fresh base-branch baseline was captured for this revision.** A detached
+  worktree at `feature/sqlite` = `c082af7b6f0ae5e24e32b5e9b56be857b6826686` was
+  created (`git worktree add --detach`) and the same virtualenv interpreter was
+  run against it: **252 passed, 1 skipped, 0 failed** (0.75s), 4 warnings. The
+  skip is `tests/test_app_compute.py:344` (no worker interpreter in this sandbox),
+  which is why the earlier symlinked-venv measurement read 253 passed. The task
+  branch at this revision is 272 passed / 0 failed / 0 skipped; the difference is
+  the +11 declaration-validation tests, and no base test regressed. The worktree
+  was removed afterwards; no branch was modified.
+- Drift detection for the declaration test was verified by mutation: moving
+  `expected_version` back below `observed_compute_json` in `records.md`
+  reproduced the original `TypeError` and failed 10 of the 11 declaration tests
+  (the materialization fixture is shared); the file was restored from a copy and
+  the suite returned to green. This is the same class of check used for the
+  `words-response.json` mutation.
 - This is a source audit, not a deployment/data audit. No live filesystem,
   real interview, backup, cross-platform runtime, lock-contention, disk-full,
   migration, or crash-recovery behavior was exercised. The SQLite designs in

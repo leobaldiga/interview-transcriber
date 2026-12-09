@@ -7,9 +7,33 @@ this head. Semantics, ownership and transaction boundaries live in
 `docs/sqlite/contracts.md` (§3, §4, §5, §9, §10); this file defines *shape*:
 required fields, optionality, defaults, identifiers and versioning.
 
+**Declaration format.** The `python` blocks below are *not* illustrations: read in
+order they are the concatenation of one module, `storage/records.py`, and they are
+meant to be materializable exactly as written. The module begins with
+
+```python
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from typing import Any, ClassVar, Final, Generic, Literal, TypeVar, Union
+```
+
+and every block that follows is appended to it in document order. This is checked
+mechanically, not asserted: `tests/test_sqlite_record_declarations.py` extracts the
+blocks, prepends that header, executes the result, and resolves every annotation
+with `typing.get_type_hints`, so a required-after-default field, an undefined
+referenced type, or a broken sentinel fails the test suite instead of being
+discovered by task 02. Two conventions follow from that: forward references inside
+annotations are legal (`from __future__ import annotations` makes them strings),
+and any name a declaration references must be declared in this file.
+
 Conventions used below
 
 - `T | None = None` means the field is optional and defaults to absent.
+- Every declaration is an ordinary `@dataclass(frozen=True)` — no keyword-only
+  dataclasses — so required fields must precede defaulted ones. `FinalizeSuccess`
+  broke that rule; the validation test now catches it for the whole file.
 - "Omitted" vs "explicit `None`" (§3.4) is expressed with a real sentinel class,
   not `object()`: `UnsetType` has no instances other than `Unset`, so a type
   checker can exclude it from normal values. See §6.
@@ -266,9 +290,9 @@ Rules:
    every `PreparedArtifact.revision_id` must equal it. A mismatch is
    `Conflict{code:'artifact_target_mismatch'}` and the transaction rolls back —
    the bytes stay as report-only orphans.
-3. `audio_conversion` is the one kind with no revision target
-   (`revision_id=""`, `run_id` set), which is why `artifacts.revision_id` is
-   `NULL`-able with a `CHK` that requires it for every other kind.
+3. `audio_conversion` is the one kind with no revision target: `run_id` is set and
+   `revision_id` is `None`, which becomes SQL `NULL` — the same value the column
+   stores, so no empty-string sentinel exists anywhere (§2.1 `CHK`, §3.4c).
 4. Rejected alternative: letting `prepare` mint the revision id. That would make
    the path and the row independent facts and is precisely the disagreement this
    rule prevents.
@@ -279,7 +303,17 @@ Rules:
 ArtifactKind = Literal["audio_conversion","transcript_txt","subtitle_srt",
                        "transcript_json","other"]
 ArtifactState = Literal["staged","published","delete_pending","deleted","missing"]
-ArtifactRole = Literal["current_text","timed","run_audio"]   # §5.5 resolution roles
+
+# Resolution roles (§5.5): which authority a read resolves through.
+ArtifactRole = Literal["current_text","timed","run_audio"]
+
+# Attachment roles (§3.4c): which authority `attach_artifacts` may repair. A
+# repair proves the pointer it serves still names the target, so only roles that
+# *have* a revision pointer are attachable. Run audio has no revision pointer, so
+# it is not repairable through `attach_artifacts` (§3.4c step 2):
+# `audio_conversion` rows are attached by the run-lifecycle write that produces
+# them (`finalize_success`), and are resolved for reads by role `run_audio`.
+AttachmentRole = Literal["current_text","timed"]
 
 @dataclass(frozen=True)
 class PreparedArtifact:                   # P1/P2 result — bytes on disk, NO row
@@ -290,7 +324,7 @@ class PreparedArtifact:                   # P1/P2 result — bytes on disk, NO r
     # rejects any mismatch with Conflict before inserting. Never inferred later.
     job_id: str
     run_id: str
-    revision_id: str                      # "" only for kind="audio_conversion" (§2.1 CHK)
+    revision_id: str | None               # None iff kind="audio_conversion" (§2.1 CHK)
     root_id: str
     relative_path: str                    # unique, immutable, no generation in path
     size_bytes: int
@@ -300,13 +334,31 @@ class PreparedArtifact:                   # P1/P2 result — bytes on disk, NO r
     # `generation` is deliberately absent: it is assigned inside the commit (§3.5)
 
 @dataclass(frozen=True)
+class PreparedExports:                   # ExportService.prepare_exports result (§5.5)
+    public_id: str
+    revision_id: str
+    role: AttachmentRole
+    prepared: tuple[PreparedArtifact, ...]   # () when nothing was missing
+    # Pointer/version values *read* by the preparation step, for callers that are
+    # repairing. A selecting caller must pass its own captured expectations
+    # instead (§3.4b/§5.5) — never these, or a stale expectation would silently
+    # become a fresh one. Preparation itself writes nothing, so this record is
+    # evidence, not an authorization.
+    observed_pointer: str | None
+    observed_version: int
+
+@dataclass(frozen=True)
 class FinalizeSuccess:                    # input to Repository.finalize_success (§3.5)
     run_id: str
     revision: RevisionDraft               # origin="machine", has_timing per result
     prepared_artifacts: tuple[PreparedArtifact, ...]
     ended_at_us: int
+    expected_version: int                 # jobs.row_version precondition; REQUIRED
     observed_compute_json: str | None = None
-    expected_version: int                 # jobs.row_version precondition; no default
+    # Field order is load-bearing: every required field precedes every defaulted
+    # one, so the ordinary (non-keyword-only) dataclass is constructible. This
+    # class previously failed with "non-default argument follows default argument";
+    # tests/test_sqlite_record_declarations.py now materializes the whole file.
 
 @dataclass(frozen=True)
 class FinalizeOutcome:
@@ -344,10 +396,14 @@ class SelectRevision:                     # input to Repository.select_revision
 @dataclass(frozen=True)
 class ArtifactAttachment:                 # input to Repository.attach_artifacts
     revision_id: str                      # existing target; no revision is created
-    role: ArtifactRole                    # authority that must already name the target
+    role: AttachmentRole                  # authority that must already name the target
     expected_revision_id: str             # value that pointer must still hold
     expected_version: int
     prepared_artifacts: tuple[PreparedArtifact, ...]
+    # `role` is AttachmentRole, not ArtifactRole: run audio has no revision
+    # pointer, so it has no target this command could validate. Audio repair is
+    # explicitly out of scope for task 01 (§3.4c) — do not add an optional
+    # revision id here to smuggle it in.
 
 @dataclass(frozen=True)
 class Artifact:
@@ -530,7 +586,7 @@ class ImportCheckpoint:
 writes. `import_legacy` is idempotent on `(root_id, source_path, source_sha256)`
 and checkpoints after each record.
 
-## 6. Paging, errors, and preconditions
+## 6. Paging, errors, preconditions, and worker-safety records
 
 ```python
 T = TypeVar("T")
@@ -604,6 +660,66 @@ class VersionPrecondition:
     expected: int                        # must equal jobs.row_version, else Conflict
 ```
 
+### 6.1 Worker-safety records (§3.7, §9.3–9.5)
+
+These four cross the task 02 / task 05 boundary — `Repository.claim_worker`,
+`Repository.mark_worker_stopped` and `JobService.recover_startup` are declared in
+`contracts.md` §6 and name them in their signatures, so task 01 owes their shared
+shape rather than leaving an "exact" signature over undefined types. Task 05 owns
+the behaviour that produces them; task 02 stores and returns them.
+
+```python
+@dataclass(frozen=True)
+class WorkerProbe:                       # input to Repository.claim_worker (§9.4)
+    claimant_id: str                     # opaque caller id, for diagnostics only
+    probe_at_us: int
+    live_pids: tuple[int, ...] = ()      # the OS probe positively reports these alive
+    unresolved_pids: tuple[int, ...] = ()  # probe could not decide -> fail closed
+
+@dataclass(frozen=True)
+class WorkerClaim:                       # the granted single-GPU-worker slot
+    run_id: str
+    job_id: str
+    worker_pid: int                      # recorded on the run row in the same commit
+    claimed_at_us: int
+
+@dataclass(frozen=True)
+class RecoveryReport:                    # result of JobService.recover_startup (§9.3)
+    runs_examined: int
+    runs_interrupted: int                # closed; worker_stopped_at_us left NULL
+    runs_queued_closed: int              # never launched; closed with proof
+    workers_reaped: int
+    unresolved_run_ids: tuple[str, ...]  # currently blocking retry and deletion (§3.7)
+    errors: tuple[str, ...] = ()
+
+@dataclass(frozen=True)
+class OperatorConfirmation:              # audited human assertion (§9.5, Q11)
+    run_id: str
+    confirmed_by: str                    # eligibility is Q11; the record does not decide it
+    confirmed_at_us: int
+    reason: str
+```
+
+### 6.2 Stable error codes
+
+One code per condition, used identically by the interfaces, the transitions in
+`contracts.md` §3/§4/§9, the walkthroughs in §17, and the implementation-stage test
+requirements:
+
+| `Conflict.code` | Condition | Raised by |
+|---|---|---|
+| `worker_still_running` | a PID probe **positively** reports a recorded worker alive | `claim_worker` only (the only path that probes inside a claim) |
+| `worker_unconfirmed` | `may_still_write(:job)` holds and liveness is **not proven** — either the probe is inconclusive or the check is database-only | `create_run`, `claim_worker`, `authorize_deletion` |
+| `stale_job` | `row_version != expected_version` | every write command |
+| `stale_revision` | the role-relevant pointer no longer holds `expected_revision_id` (carries `current`) | `select_revision`, `attach_artifacts` |
+| `run_open` | the referenced run is not terminal in the final state | `commit_edit_revision`, `select_revision` |
+| `artifact_target_mismatch` | `PreparedArtifact` ownership disagrees with the committed rows | `finalize_success`, all three §3.4 commands |
+
+`worker_still_running` and `worker_unconfirmed` are therefore **not**
+interchangeable: only the first asserts that a writer exists. A database-only
+predicate can never raise `worker_still_running`, because a terminal row is not
+evidence of a live process (§3.7).
+
 Existing HTTP error bodies keep their current shape
 (`{"detail": "..."}`); the typed errors above are the internal layer that
 produces them, plus `code`/`current` where the API already returns a structured
@@ -616,10 +732,10 @@ conflict today (characterized in
 |---|---|
 | 02 | every dataclass in this file: it owns the schema and the `Repository` methods that consume them. Nothing here is "import-only" to 02. |
 | 03 | `LegacySource`, `RootMappings`, `LegacyJobRecord`, `LegacyRunRecord`, `LegacyTranscriptCandidate`, `LegacyDictionaryRecord`, `LegacyArtifactRecord`, `LegacyIssue`, `ImportReport`, `ImportCheckpoint`, `PreparedArtifact`. Importer only — it does **not** call `finalize_success` and is **not** the runtime worker adapter (§14 in `contracts.md`). |
-| 04 | `PreparedArtifact`, `Artifact`, `ArtifactKind`, `ArtifactRole`, `allocate_artifact_id`, `CleanupReport`, `CleanupFailure`, `StorageError`. |
-| 05 | `Job*`, `Run*`, `DeletionTicket`, `JobEventDraft`, `Page`, `Conflict`, `RunResult`, `FinalizeSuccess`, `FinalizeOutcome`, `RevisionOutcome`. Owns the worker adapter and lifecycle. |
-| 06 | `RevisionDraft`, `TranscriptRevision`, `Segment*`, `Speaker*`, `RevisionPrecondition`, `UnsetType`, `UNSET`, `EditRevision`, `SelectRevision`, `ArtifactAttachment`, `RevisionOutcome`, `PreparedArtifact`, `allocate_revision_id`. |
-| 07 | `Artifact`, `PreparedArtifact`, `ArtifactKind`, `ArtifactRole`, `ArtifactAttachment`, `RevisionOutcome`. Export render/repair only. |
+| 04 | `PreparedArtifact`, `Artifact`, `ArtifactKind`, `ArtifactRole`, `AttachmentRole`, `PreparedExports`, `allocate_artifact_id`, `CleanupReport`, `CleanupFailure`, `StorageError`. Filesystem preparation only; it never writes a row. |
+| 05 | `Job*`, `Run*`, `DeletionTicket`, `JobEventDraft`, `Page`, `Conflict`, `RunResult`, `FinalizeSuccess`, `FinalizeOutcome`, `RevisionOutcome`, `WorkerProbe`, `WorkerClaim`, `RecoveryReport`, `OperatorConfirmation`. Owns the worker adapter and lifecycle, including the behaviour behind the worker-safety records in §6.1. |
+| 06 | `RevisionDraft`, `TranscriptRevision`, `Segment*`, `Speaker*`, `RevisionPrecondition`, `UnsetType`, `UNSET`, `EditRevision`, `SelectRevision`, `ArtifactAttachment`, `RevisionOutcome`, `PreparedArtifact`, `PreparedExports`, `allocate_revision_id`. |
+| 07 | `Artifact`, `PreparedArtifact`, `PreparedExports`, `ArtifactKind`, `ArtifactRole`, `AttachmentRole`, `ArtifactAttachment`, `RevisionOutcome`. Export render/prepare/repair only — `prepare_exports` writes nothing and `repair_exports` performs exactly one `attach_artifacts` (§5.5). |
 | 08 | `Group`, `DictionaryScope`, `DictionaryEntry*` |
 | 09 / 10 | only the types crossing the HTTP boundary; MCP maps, never reads the DB |
 

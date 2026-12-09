@@ -113,7 +113,7 @@ Notation: `FK` = foreign key; `DEF` = `DEFERRABLE INITIALLY DEFERRED`;
 | `transcript_revisions` | `id TEXT PK`, `job_id TEXT NOT NULL FK jobs(public_id) ON DELETE RESTRICT`, `run_id TEXT NOT NULL`, `parent_revision_id TEXT NULL`, `origin TEXT NOT NULL CHK(origin IN ('machine','structured_edit','text_only_manual','text_only_import','legacy_unknown'))`, `created_at_us NOT NULL`, `language_code`, `duration_s`, `has_timing INTEGER NOT NULL CHK(has_timing IN (0,1))`, `text_body TEXT NULL`, `source_provenance_json`, `unknown_fields_json`, `num_speakers`. `UQ(id,job_id)`, `UQ(id,run_id)`, `FK (run_id,job_id) -> runs(id,job_id) DEF`, `FK (parent_revision_id,job_id) -> transcript_revisions(id,job_id) DEF`, `CHK(has_timing=1 OR text_body IS NOT NULL)` (text-only carries exact text), `CHK(has_timing=0 OR text_body IS NULL)` (timed revisions derive text from segments). |
 | `segments` | `revision_id TEXT NOT NULL FK transcript_revisions(id) ON DELETE RESTRICT`, `ordinal INTEGER NOT NULL CHK(ordinal>=0)`, `start_s REAL NULL`, `end_s REAL NULL`, `speaker_id TEXT NULL`, `text TEXT NOT NULL`, `word_data_json TEXT NULL`, `PK(revision_id,ordinal)`, `CHK((start_s IS NULL AND end_s IS NULL) OR (start_s IS NOT NULL AND end_s IS NOT NULL AND end_s>=start_s))`, `FK (revision_id,speaker_id) -> speakers(revision_id,id) DEF`. Index `(revision_id,start_s,ordinal)`. Retain legacy word timing/probability in `word_data_json`; no row-per-word unless measured queries justify it. |
 | `speakers` | `id TEXT PK`, `revision_id TEXT NOT NULL FK transcript_revisions(id) ON DELETE RESTRICT`, `ordinal INTEGER NOT NULL CHK(ordinal>=0)`, `label TEXT NOT NULL`, `UQ(revision_id,label)`, `UQ(revision_id,ordinal)`, `UQ(revision_id,id)`. Speaker identity is revision-local. |
-| `artifacts` | `id TEXT PK`, `job_id TEXT NOT NULL`, `run_id TEXT NOT NULL`, `revision_id TEXT NULL`, `kind TEXT NOT NULL CHK(kind IN ('audio_conversion','transcript_txt','subtitle_srt','transcript_json','other'))`, `root_id TEXT NOT NULL FK storage_roots(id) ON DELETE RESTRICT`, `relative_path TEXT NOT NULL`, `media_type`, `size_bytes`, `sha256`, `generation INTEGER NOT NULL CHK(generation>0)`, `state TEXT NOT NULL CHK(state IN ('staged','published','delete_pending','deleted','missing'))`, `created_at_us NOT NULL`, `published_at_us`, `deleted_at_us`. `UQ(root_id,relative_path)`, `UQ(job_id,revision_id,kind,generation)`, `FK (run_id,job_id) -> runs(id, job_id) DEF`, `FK (revision_id,run_id) -> transcript_revisions(id,run_id) DEF`, `CHK(revision_id IS NOT NULL OR kind='audio_conversion')`. Indexes `(job_id,kind,generation)`, `(revision_id,kind,generation DESC)` and `(revision_id,kind)`. **`generation` is metadata ordering only and never appears in a path** (§5.1): it is assigned inside the commit transaction, while the path is fixed earlier from the pre-allocated `id`, so no ordering value has to be known before bytes are written. |
+| `artifacts` | `id TEXT PK`, `job_id TEXT NOT NULL`, `run_id TEXT NOT NULL`, `revision_id TEXT NULL`, `kind TEXT NOT NULL CHK(kind IN ('audio_conversion','transcript_txt','subtitle_srt','transcript_json','other'))`, `root_id TEXT NOT NULL FK storage_roots(id) ON DELETE RESTRICT`, `relative_path TEXT NOT NULL`, `media_type`, `size_bytes`, `sha256`, `generation INTEGER NOT NULL CHK(generation>0)`, `state TEXT NOT NULL CHK(state IN ('staged','published','delete_pending','deleted','missing'))`, `created_at_us NOT NULL`, `published_at_us`, `deleted_at_us`. `UQ(root_id,relative_path)`, `UQ(job_id,revision_id,kind,generation)`, `FK (run_id,job_id) -> runs(id, job_id) DEF`, `FK (revision_id,run_id) -> transcript_revisions(id,run_id) DEF`, `CHK((kind='audio_conversion') = (revision_id IS NULL))`. Indexes `(job_id,kind,generation)`, `(revision_id,kind,generation DESC)` and `(revision_id,kind)`. **`generation` is metadata ordering only and never appears in a path** (§5.1): it is assigned inside the commit transaction, while the path is fixed earlier from the pre-allocated `id`, so no ordering value has to be known before bytes are written. |
 | `dictionary_entries` | `id TEXT PK`, `scope_kind TEXT NOT NULL CHK(scope_kind IN ('global','group'))`, `group_id TEXT NULL FK groups(id) ON DELETE RESTRICT`, `source_key TEXT NOT NULL`, `replacement TEXT NOT NULL`, `ordinal INTEGER NOT NULL`, `created_at_us`, `updated_at_us`, `CHK((scope_kind='global')=(group_id IS NULL))`. Uniqueness is defined by two partial indexes (§11) — not by a nullable composite key. |
 | `job_events` | `id INTEGER PK AUTOINCREMENT`, `job_id TEXT NOT NULL FK jobs(public_id) ON DELETE CASCADE`, `run_id TEXT NULL`, `at_us`, `kind`, `stage`, `message`, `details_json`. Index `(job_id,at_us,id)`. Persist transitions/errors, not each poll or worker log line. Retention is configurable and bounded. |
 | `deletion_log` | `id INTEGER PK AUTOINCREMENT`, `entity_kind TEXT NOT NULL CHK(entity_kind IN ('job','recording','group'))`, `entity_id TEXT NOT NULL`, `request_at_us NOT NULL`, `completed_at_us`, `state TEXT NOT NULL CHK(state IN ('pending','complete','abandoned'))`, `detail_json`. **No foreign key, deliberately**: the log must outlive the row it describes. Audit/completion evidence for §4. |
@@ -273,9 +273,24 @@ prepared in §5.2. Filesystem work is finished before the transaction starts.
 
 #### 3.4b `select_revision` — select an existing revision
 
-Owner: **task 06**. Creates **no** revision and performs **no** edit. Required
-exports are rendered and prepared by task 07's `ensure_exports` *before* this
-call (§5.5); this method only moves pointers.
+Owner: **task 06**. Creates **no** revision, performs **no** edit, and is the only
+place a selection happens. Inputs: `public_id`, `revision_id`,
+`expected_current_revision_id`, `expected_version`, `prepared_artifacts` (possibly
+empty — see step 4).
+
+Required exports for `role='timed'` are rendered and prepared **before** this call
+by `ExportService.prepare_exports`, which writes **nothing** (§5.5). This method
+then performs exactly **one** write transaction that inserts any prepared artifact
+rows and moves the pointers. It never calls `repair_exports`: that helper ends in
+an `attach_artifacts` commit, and a selection after it would be a second
+transaction — "select R1" is one atomic repository write, not a repair followed by
+a pointer move (§5.5).
+
+The caller's `expected_current_revision_id` and `expected_version` are the values
+it captured when it read the job for this user action. Preparation does not refresh
+them; if the world moved meanwhile the caller gets `stale_job` / `stale_revision`
+and must retry. Neither `select_revision` nor `prepare_exports` re-bases a stale
+expectation onto a freshly read value.
 
 1. `BEGIN IMMEDIATE`; load `jobs`; `deletion_state IS NULL`;
    `row_version == expected_version` else `Conflict{code:'stale_job'}`.
@@ -284,7 +299,9 @@ call (§5.5); this method only moves pointers.
    `run_id`'s run is terminal in the **final** state (§3.3) → else
    `NotFound` / `Conflict{code:'run_open'}`.
 4. Insert the prepared (`prepared_artifacts`) artifact rows for *that* revision
-   with the same ownership validation as 3.4a step 5.
+   with the same ownership validation as 3.4a step 5. When `prepared_artifacts`
+   is empty — nothing was missing — the transaction is a pure pointer move and
+   still performs its version check exactly once.
 5. Set `current_revision_id = revision_id`. Set `timed_revision_id =
    revision_id` iff that revision `has_timing=1`; selecting a text-only
    revision **leaves `timed_revision_id` untouched** (§3.6).
@@ -296,16 +313,27 @@ update and the artifact inserts share one transaction.
 
 #### 3.4c `attach_artifacts` — attach regenerated artifacts to an existing revision
 
-Owner: **task 04** (`ArtifactService.prepare`) drives it; the commit is
-`Repository.attach_artifacts`. Creates **no** revision and changes **no**
-revision pointer — this is the repair path (a missing/wrong SRT or JSON for a
-revision that is already the authority).
+Owner: **task 07** drives it via `ExportService.repair_exports` (prepare + exactly
+this one commit); the commit itself is `Repository.attach_artifacts`, owned by
+**task 04**'s caller on task 02's repository. Creates **no** revision, changes
+**no** revision pointer, and never selects — this is the repair path (a
+missing/wrong SRT or JSON for a revision that is already the authority).
+
+**Scope:** `role` is `current_text` or `timed` only (§`AttachmentRole`). Run-audio
+repair is **explicitly out of scope** for task 01: `audio_conversion` rows have no
+revision pointer to validate, so they cannot satisfy step 3. They are attached by
+the run-lifecycle write that produces them (`finalize_success` with a
+`PreparedArtifact` whose `revision_id` is `None` → SQL `NULL`, §3.5) and are read
+through resolution role `run_audio` (§5.5). No optional revision id is added here
+to smuggle audio in; if audio repair is later needed it becomes its own
+run-targeted command, not a wider `attach_artifacts`.
 
 1. `BEGIN IMMEDIATE`; `jobs` loaded; `deletion_state IS NULL`;
    `row_version == expected_version` else `Conflict{code:'stale_job'}`.
 2. Resolve the authority pointer from `role`:
    `role='timed'` → `jobs.timed_revision_id`, `role='current_text'` →
-   `jobs.current_revision_id`, `role='run_audio'` → no pointer.
+   `jobs.current_revision_id`. There is no third role: `role='run_audio'` is a
+   `ValidationError` here, not a silent no-pointer branch.
 3. Require that pointer `== expected_revision_id` and `== revision_id`; otherwise
    `Conflict{code:'stale_revision', current: <pointer value>}`. **This is the
    fix for the split-pointer case:** repairing R1's SRT checks
@@ -313,7 +341,8 @@ revision that is already the authority).
    cannot make the repair fail, and the repair cannot silently reselect plaintext.
 4. Validate every kind in `prepared_artifacts` serves that role
    (`transcript_json`/`subtitle_srt` ⇒ `timed`; `transcript_txt` ⇒
-   `current_text`; `audio_conversion` ⇒ `run_audio`) → else `ValidationError`.
+   `current_text`) → else `ValidationError`. `audio_conversion` is rejected:
+   `ArtifactRole` still resolves it for reads, `AttachmentRole` does not attach it.
 5. Insert artifact rows at `generation = max(generation)+1` for the first new
    kind, with `PreparedArtifact.{job_id,run_id,revision_id}` matching the target
    revision's rows; mismatch → `Conflict{code:'artifact_target_mismatch'}`.
@@ -492,9 +521,12 @@ deletable while a crashed runtime run from today is not.
 
 1. **Retry / new attempt creation** (`Repository.create_run`, task 05's retry
    path). `BEGIN IMMEDIATE`; require `NOT may_still_write(:job)` → otherwise
-   `Conflict{code:'worker_still_running'}` with the offending run ids in
+   `Conflict{code:'worker_unconfirmed'}` with the offending run ids in
    `Conflict.detail`. Creating Run 2 while Run 1's liveness is unresolved is
    impossible by construction — this is the fix for the Run 1 → Run 2 bypass.
+   The code is `worker_unconfirmed`, not `worker_still_running`: this check reads
+   rows only and never probes, so it cannot assert that a writer exists
+   (`records.md` §6.2).
 2. **Worker claim / single-GPU-worker slot** (§9.4 claim). The same predicate is
    evaluated **globally**, over all jobs, in the claiming transaction: a worker
    slot is not handed out while any run anywhere has unproven liveness. The
@@ -503,10 +535,15 @@ deletable while a crashed runtime run from today is not.
    `worker_stopped_at_us IS NULL`, and if any probe says "alive or unknowable"
    the claim fails closed. A DB row that is terminal is not evidence; the PID
    probe is the evidence, and when the probe itself cannot run the answer is
-   "not stopped" (fail closed, §9.5).
+   "not stopped" (fail closed, §9.5). Two outcomes, two codes: a probe that
+   positively reports a recorded pid alive is
+   `Conflict{code:'worker_still_running'}`; a predicate hit with an inconclusive
+   probe is `Conflict{code:'worker_unconfirmed'}`. This is the only path that may
+   raise the first code, because it is the only one that probes.
 3. **Deletion** (§4.2/§4.3). The authorization transaction evaluates
    `NOT may_still_write(:job)` over **all** runs before writing
-   `deletion_state='cleanup_pending'`. A newer, fully-confirmed Run 2 cannot
+   `deletion_state='cleanup_pending'` → otherwise `409 {code:'worker_unconfirmed'}`
+   (rows only, no probe). A newer, fully-confirmed Run 2 cannot
    clear Run 1's block, because Run 2's confirmation sets its own
    `worker_stopped_at_us` and leaves Run 1's NULL.
 
@@ -527,13 +564,30 @@ deletable while a crashed runtime run from today is not.
 **Design walkthrough W8 + implementation-stage test requirement.** §17 W8 walks
 the exact two-run sequence (Run 1 interrupted with unresolved liveness → Run 2
 created and completed with confirmation → deletion attempt) as a design check.
-Task 02 must ship a test that inserts Run 1 with `ended_at_us` set and
-`worker_stopped_at_us` NULL, then asserts: (a) `create_run` for a second attempt
-raises `Conflict{code:'worker_still_running'}`; (b) after setting
-`worker_stopped_at_us`, the same call succeeds; (c) with Run 2 present and
-confirmed, `authorize_deletion` still raises `Conflict{code:'worker_still_running'}`
-while Run 1 is unresolved; (d) `await` is not used to express any of this — every
-assertion is on a transaction-visible row.
+Task 02 and task 05 must ship tests that insert Run 1 with `ended_at_us` set and
+`worker_stopped_at_us` NULL, then assert:
+
+(a) `create_run` for a second attempt raises `Conflict{code:'worker_unconfirmed'}`;
+(b) after setting `worker_stopped_at_us`, the same call succeeds;
+(c) with Run 2 present and confirmed, `authorize_deletion` still raises
+    `Conflict{code:'worker_unconfirmed'}` while Run 1 is unresolved — a newer
+    confirmed run cannot hide an older unresolved one;
+(d) an **open active run** blocks another worker claim **globally**, i.e. even for
+    a different job;
+(e) a **terminal but unconfirmed** run also blocks claims (task 05's probe path),
+    raising `worker_still_running` when the probe positively finds the pid alive
+    and `worker_unconfirmed` when it cannot decide;
+(f) the claim/spawn/PID-recording crash windows fail **closed**: a run row that
+    exists without a recorded `worker_pid`, or a claim whose spawn died before
+    recording, must not free the slot;
+(g) imported runs are excluded only because the import/cutover boundary quiesces
+    them — the test asserts the `provenance='legacy_import'` exclusion, not a
+    general assumption that old rows are safe;
+(h) `await` is not used to express any of this — every assertion is on a
+    transaction-visible row.
+
+These are future implementation acceptance requirements. Task 01 does not
+simulate them with prose and does not claim any of them holds today.
 
 ## 4. Deletion protocol (durable tombstones, chosen design)
 
@@ -806,13 +860,43 @@ today's `404 "No <kind> file for this job"`.
 
 **Missing or previously deleted exports.** If a revision is an authority pointer
 and its artifact row is `missing`/`deleted`/absent, the routes do not fail
-silently. `ExportService.ensure_exports(public_id, revision_id, role)` (task 07)
-renders from the **immutable revision data** (segments/`text_body`; no source
-audio needed for TXT/SRT/JSON), `ArtifactService.prepare`s new unique paths, then
-performs **one** repository call — `Repository.attach_artifacts` (§3.4c) when the
-revision is already the authority, or `Repository.select_revision` (§3.4b) when
-this call is also selecting it. Neither call creates a revision, and neither can
-change the other authority pointer:
+silently. Rendering is split into two helpers with **different pointer effects**,
+and the caller names which one it wants; intent is never inferred from the fact
+that a file was missing.
+
+*Repair — pointer-neutral:*
+
+```python
+ExportService.prepare_exports(public_id, revision_id, role, kinds) -> PreparedExports
+    # task 07. READ/RENDER/PREPARE ONLY: renders from the immutable revision data
+    # (segments/text_body; no source audio needed for TXT/SRT/JSON), calls
+    # ArtifactService.prepare for new unique paths, writes NO row and NO pointer.
+    # Returns the prepared artifacts plus the pointer and row_version it observed;
+    # `prepared` is empty when nothing was missing.
+    # `role` is an AttachmentRole: 'current_text' | 'timed'.
+
+ExportService.repair_exports(public_id, revision_id, role, kinds) -> RevisionOutcome
+    # task 07. prepare_exports, then exactly ONE Repository.attach_artifacts (§3.4c)
+    # carrying the prepared artifacts and the observed preconditions. Never selects.
+```
+
+*Historical selection — one atomic repository write:*
+
+```python
+TranscriptService.select_revision(public_id, revision_id,                    # task 06
+                                  expected_current_revision_id, expected_version,
+                                  prepared_artifacts) -> RevisionOutcome
+    # caller: ExportService.prepare_exports(...)          # no write
+    # then exactly one Repository.select_revision         # artifact rows + pointers
+```
+
+The selecting caller passes the `expected_current_revision_id` and
+`expected_version` it captured for the user action — **not** the values
+`prepare_exports` observed — so a race surfaces as `stale_job`/`stale_revision`
+instead of being silently re-based. Because `prepare_exports` is pointer-free, one
+"make sure the exports exist" request cannot acquire two different meanings: only
+the explicitly chosen command moves a pointer, and a repair followed by a selection
+is two commands with two commits, whose second commit re-checks the version itself.
 
 - **Repairing the timed role** checks `timed_revision_id`. After a plaintext save
   (`current_revision_id=R2`, `timed_revision_id=R1`), regenerating R1's SRT
@@ -824,6 +908,10 @@ change the other authority pointer:
   to the *other* pointer during rendering conflicts rather than being lost; the
   rendered files then stay on disk as unreferenced orphans (§5.3) and are
   report-only.
+
+Run audio is not repairable through either helper: `audio_conversion` has no
+revision pointer, so it is resolved for reads by `ArtifactRole='run_audio'` and
+attached only by `finalize_success` (§3.4c).
 
 Existing routes keep their URLs and payload shapes; they just resolve through
 this rule instead of a durable file named after the job:
@@ -859,8 +947,8 @@ class Repository:                                  # task 02 — storage/reposit
                        *, expected_version: int) -> Job: ...
     def create_run(self, public_id: str, draft: RunDraft, *,
                    expected_version: int) -> Run: ...
-        # §3.7 point 1: raises Conflict{code:'worker_still_running'} while any run
-        # of this job satisfies may_still_write()
+        # §3.7 point 1: raises Conflict{code:'worker_unconfirmed'} (database-only
+        # predicate, no probe) while any run of this job satisfies may_still_write()
     def finish_run(self, run_id: str, result: RunResult,
                    *, expected_version: int) -> Run: ...               # non-success only
     def finalize_success(self, public_id: str, run_id: str,
@@ -870,7 +958,10 @@ class Repository:                                  # task 02 — storage/reposit
     def select_revision(self, public_id: str, sel: SelectRevision) -> RevisionOutcome: ...
     def attach_artifacts(self, public_id: str, att: ArtifactAttachment) -> RevisionOutcome: ...
     def claim_worker(self, *, probe: WorkerProbe) -> WorkerClaim | None: ...
-        # §3.7 point 2: global may_still_write() + PID probe; fails closed
+        # §3.7 point 2: global may_still_write() + PID probe; fails closed.
+        # Conflict{code:'worker_still_running'} when probe.live_pids names a
+        # recorded worker; Conflict{code:'worker_unconfirmed'} when the predicate
+        # holds but liveness is unproven (probe.unresolved_pids or no probe data)
     def authorize_deletion(self, public_id: str, *,
                            expected_version: int) -> DeletionTicket: ...   # §4.2 step 1
     def mark_worker_stopped(self, run_id: str, *, expected_version: int,
@@ -882,26 +973,34 @@ class JobService:                                   # task 05 — services/jobs.
     def accept_job(self, draft: JobDraft, run: RunDraft) -> Job: ...     # §9.2
     def request_cancel(self, public_id: str, *, expected_version: int) -> Job: ...
     def retry_job(self, public_id: str, run: RunDraft, *,
-                  expected_version: int) -> Run: ...    # CreateRun + worker_still_running
+                  expected_version: int) -> Run: ...    # CreateRun + worker_unconfirmed
     def recover_startup(self) -> RecoveryReport: ...                     # §9.3
     def delete_job(self, public_id: str, *, expected_version: int) -> DeletionTicket: ...
     def run_cleanup(self, limit: int = 100) -> CleanupReport: ...
 
 class ArtifactService:                              # task 04 — storage/files.py (P1/P2 only)
-    def prepare(self, public_id: str, run_id: str, revision_id: str,
+    def prepare(self, public_id: str, run_id: str, revision_id: str | None,
                 kind: ArtifactKind, data: bytes) -> PreparedArtifact: ...
         # allocates artifact id first, stages O_EXCL, fsync, no-clobber rename;
         # commits nothing. The PreparedArtifact names its own target rows.
+        # revision_id is None only for kind='audio_conversion' (SQL NULL).
     def resolve_path(self, artifact: Artifact) -> Path: ...
     def cleanup_delete_pending(self, limit: int = 100) -> CleanupReport: ...
 
 class ExportService:                                # task 07 — services/exports.py
     def render(self, revision: TranscriptRevision, kinds: tuple[ArtifactKind, ...]
                ) -> tuple[PreparedArtifact, ...]: ...
-    def ensure_exports(self, public_id: str, revision_id: str,
-                       role: ArtifactRole,
-                       kinds: tuple[ArtifactKind, ...]) -> tuple[Artifact, ...]: ...
-        # §5.5: render + prepare + ONE attach_artifacts/select_revision call
+    def prepare_exports(self, public_id: str, revision_id: str,
+                        role: AttachmentRole,
+                        kinds: tuple[ArtifactKind, ...]) -> PreparedExports: ...
+        # §5.5 REPAIR PRIMITIVE: read + render + prepare only. Writes no row and
+        # no pointer. Returns the prepared artifacts (possibly empty) plus the
+        # observed pointer/version. Never selects; takes no selection intent.
+    def repair_exports(self, public_id: str, revision_id: str,
+                       role: AttachmentRole,
+                       kinds: tuple[ArtifactKind, ...]) -> RevisionOutcome: ...
+        # §5.5 REPAIR: prepare_exports, then exactly ONE attach_artifacts with the
+        # observed preconditions. Pointer-neutral; never selects.
 
 class TranscriptService:                            # task 06 — services/transcripts.py
     def add_revision(self, public_id: str, draft: RevisionDraft, select: bool,
@@ -913,7 +1012,13 @@ class TranscriptService:                            # task 06 — services/trans
                        *, expected_version: int) -> RevisionOutcome: ...  # §3.4a
     def select_revision(self, public_id: str, revision_id: str,
                         expected_current_revision_id: RevisionPrecondition, *,
-                        expected_version: int) -> RevisionOutcome: ...   # §3.4b
+                        expected_version: int,
+                        prepared_artifacts: tuple[PreparedArtifact, ...] = ()
+                        ) -> RevisionOutcome: ...   # §3.4b — ONE write, no repair
+        # The caller supplies expected_current_revision_id/expected_version from
+        # the read that motivated the action, and prepared_artifacts from
+        # ExportService.prepare_exports (which writes nothing). Never re-bases a
+        # stale expectation on freshly observed values.
     def rename_speaker(self, public_id, old: str, new: str,
                        expected_current_revision_id: RevisionPrecondition, *,
                        expected_version: int) -> RevisionOutcome: ...
@@ -961,7 +1066,7 @@ Ownership map (no task invents a second interface):
 | `ArtifactService` (prepare only), `storage/paths.py` | 04 | 05, 06, 07, 09 |
 | `JobService`, durable transitions, one-open-run guard, `claim_worker`, `authorize_deletion`, cancel/reap/recovery | 05 | 09, 10 |
 | `TranscriptService` (structured + text-only + speakers, `select_revision`) | 06 | 07, 09 |
-| `ExportService` (renders `PreparedArtifact`s, `ensure_exports` repair) | 07 | 09 |
+| `ExportService` (`render`, `prepare_exports`, `repair_exports`) | 07 | 09 |
 | `CatalogService` (groups, dictionary precedence) | 08 | 09 |
 | Legacy importer (`scripts/import_legacy.py`, writes `provenance='legacy_import'`) | 03 | — |
 | Route adaptation | 09 | browser |
@@ -1042,7 +1147,7 @@ Anything not listed is rejected with `409 Conflict`. Every transition carries
 | `cancel_requested` | `canceled` | **only** after the worker-stop confirmation is durably obtained (`worker_stopped_at_us` set), §9.4 |
 | `cancel_requested` | `failed` | worker died on its own without a clean stop, so the attempt is an error rather than a cancelled run |
 | `cancel_requested` | `interrupted` | crash/startup where it cannot be established that the worker stopped (§9.5) — recovery path, not a dead end |
-| `failed` \| `interrupted` \| `canceled` | `queued` | explicit operator retry; **must** create a new run in the same transaction, and is refused with `409 worker_still_running` while any run of the job satisfies `may_still_write` (§3.7 point 1) |
+| `failed` \| `interrupted` \| `canceled` | `queued` | explicit operator retry; **must** create a new run in the same transaction, and is refused with `409 worker_unconfirmed` while any run of the job satisfies `may_still_write` (§3.7 point 1) |
 | `complete` | — | terminal; edits create revisions (§3.4a), never a status change |
 
 Job status and its latest run status move in the same transaction, and the
@@ -1139,7 +1244,7 @@ none of them writes another run's proof:
 | Entry point | Owner | Reads | Writes |
 |---|---|---|---|
 | recovery (`recover_startup`) | 05 | `worker_pid`, `cancel_requested_at_us`, probe | its own open run's status, `ended_at_us`, `worker_stopped_at_us` if proven |
-| retry (`create_run`) | 05 → `Repository` | `may_still_write(:job)` over all runs | a **new** run row only, or `Conflict{code:'worker_still_running'}` |
+| retry (`create_run`) | 05 → `Repository` | `may_still_write(:job)` over all runs | a **new** run row only, or `Conflict{code:'worker_unconfirmed'}` |
 | worker claim (`claim_worker`) | 02/05 | `may_still_write()` **globally** + PID probe of every unresolved row | `worker_pid` on the claimed run, else fail closed with no claim |
 | deletion (`authorize_deletion`) | 02 | `may_still_write(:job)` over all runs + no open run | `deletion_state`, `deletion_log`, artifact states |
 | operator confirmation | 02, gated by **Q11** | `operator_confirmation` row | that run's `worker_stopped_at_us` with `confirmed_by`/`confirmed_at_us` |
@@ -1170,8 +1275,9 @@ left `NULL` — that durable fact *is* the block; `cleanup_blocked` is a derived
 report label, not a stored column, so there is no second source of truth to keep
 in sync. Because the predicate in §3.7 ranges over all runs of the job, this
 single row blocks **both** output deletion (`409 {code:'worker_unconfirmed'}` from
-stage 1 of §4.2) **and** retry/new-attempt creation (`409 {code:'worker_unconfirmed'}`,
-which is the same condition `create_run` reports as `worker_still_running`).
+stage 1 of §4.2) **and** retry/new-attempt creation (`409 {code:'worker_unconfirmed'}`
+from `create_run`). It is one condition, so it has one code; only task 05's claim
+path, which probes, can additionally report `worker_still_running`.
 Publication and reads remain permitted because they never write into a directory
 a foreign process might still own. Clearing the block means recording a
 confirmation: an `operator_confirmation` row (`run_id`, actor, timestamp, note)
@@ -1350,9 +1456,9 @@ belong to tasks 02–04 and 11 and require the SQLite implementation to exist.
 | 04 — media roots/files | `storage/paths.py`, `files.py`, **`ArtifactService.prepare`** (filesystem only, no commit), no-clobber publication, cleanup (§4.2/§5.2). Drives `attach_artifacts` repairs. Depends on 02. |
 | 05 — jobs/queue | `services/jobs.py`, transitions (§9), **runtime worker adapter**, cancellation reaping, startup recovery, `claim_worker`, deletion tickets, one-process guard (§3.7 enforcement). Depends on 02, 04. |
 | 06 — transcript revisions | `services/transcripts.py`, structured + text-only revisions, speakers, preconditions and the three commands (§3.4). Depends on 02, 04. |
-| 07 — exports | `services/exports.py`: `render` → `PreparedArtifact`s, `ensure_exports` regeneration and repair (§5.5). Depends on 04, 06 (and 05 for run context). |
+| 07 — exports | `services/exports.py`: `render` → `PreparedArtifact`s, `prepare_exports` (write-free) and `repair_exports` (§5.5). Depends on 04, 06 (and 05 for run context). |
 | 08 — groups/dictionaries | `services/catalog.py`, group lifecycle, dictionary scopes (§11). Depends on 02. |
-| 09 — browser/API parity | Adapt route handlers to `resolve_artifact`/`ensure_exports`; keep the `api/` fixtures green. Depends on 05–08. |
+| 09 — browser/API parity | Adapt route handlers to `resolve_artifact`/`prepare_exports`/`repair_exports`, and to `select_revision` for historical selection; keep the `api/` fixtures green. Depends on 05–08. |
 | 10 — MCP parity | Proxy stays HTTP-only; validate listing/search/retrieval parity and text-only/MCP timing behavior (§10.1). Depends on 09. |
 | 11 — operations | Backup/restore, integrity/FK checks, report-only reconciliation, retention execution (Q9), lock/read-only/full-disk drills, rollback runbook. Depends on 02–10. |
 | 12 — validation/cutover | Dry-run on synthetic then operator-approved data, import reports, parity, cutover. Depends on all, plus separate operator approval. |
@@ -1485,17 +1591,24 @@ and the orphans are report-only (§5.4 category 3).
 **W7 — Selecting an older revision whose exports need regeneration.** Pre-state:
 `R1` (timed, published TXT/SRT/JSON), `R2` (text-only edit), `R3` current
 (`current_revision_id=R3`, `timed_revision_id=R1`), `R1`'s SRT row `missing`
-after an operator-side loss. Selecting `R1`: `ExportService.ensure_exports(…,
-role='timed', kinds=('subtitle_srt',))` renders SRT from `R1`'s immutable segments
-(no audio needed), `ArtifactService.prepare`s a new unique path, then **one**
-`Repository.select_revision` (§3.4b) with `revision_id=R1`,
-`expected_current_revision_id=R3`, `expected_version=<read value>` and the
-prepared SRT. Committed post-state: `current_revision_id=R1`,
+after an operator-side loss. This is a **selection**, so the caller captured
+`expected_current_revision_id=R3` and `expected_version=<value read for this
+action>` when it read the job for the user, and never re-reads them afterwards.
+Then: `ExportService.prepare_exports(public_id, R1, role='timed',
+kinds=('subtitle_srt',))` renders SRT from `R1`'s immutable segments (no audio
+needed) and `ArtifactService.prepare`s a new unique path — **it writes no row and
+no pointer** — and finally **one** `Repository.select_revision` (§3.4b) with
+`revision_id=R1`, the caller's two expectations, and
+`prepared_artifacts=(srt,)`. Committed post-state: `current_revision_id=R1`,
 `timed_revision_id=R1` (has_timing=1), new `artifacts` row `published` at
 `generation=max+1`, `row_version+1`, `select` event; `jobs.status` untouched. If
+nothing had been missing, `prepare_exports` returns an empty `prepared` tuple and
+the *same* single call still moves the pointer — the pointer effect comes from the
+command the caller chose, never from whether a file happened to be absent. If
 retained rows still existed, `resolve_artifact` would have returned the highest
 `generation` deterministically (§5.5 ordering), so regeneration only happens for
-genuinely absent files. Concurrent writer → `Conflict{stale_revision}` and the new
+genuinely absent files. Concurrent writer → `Conflict{stale_revision}` or
+`Conflict{stale_job}` against the caller's own expectations, and the new
 generation stays an orphan; nothing half-selected.
 
 **W8 — Cross-attempt unresolved worker (the sequence finding 1 described).**
@@ -1504,7 +1617,8 @@ Pre-state: job with `current_run_id=run1`; `run1.status='interrupted'`,
 (recovery could not prove the writer died); `run1.provenance='runtime'`.
 Filesystem: no action in this walkthrough — the danger *is* inaction. Attempt 1:
 `create_run` (§3.7 point 1) evaluates `may_still_write(:job)` → true →
-`Conflict{code:'worker_still_running', detail:{runs:['run1']}}`; no Run 2 row
+`Conflict{code:'worker_unconfirmed', detail:{runs:['run1']}}` (a database-only
+predicate cannot raise `worker_still_running`, §records 6.2); no Run 2 row
 exists, so the "newer confirmed run hides an older unresolved one" state is
 unreachable through the retry path at all. Attempt 2 (the state the review asked
 about, constructed directly in a test rather than by the API): suppose `run2` is
@@ -1525,10 +1639,14 @@ implementation-stage test asserts exactly attempts 1–4, as listed in §3.7.
 **W9 — Split-pointer timed-export repair (finding 2A).** Pre-state: a plaintext
 save already happened, so `current_revision_id=R2` (`text_only_manual`) and
 `timed_revision_id=R1` (`has_timing=1`). `R1`'s SRT row is `missing`.
-`ensure_exports(…, revision_id=R1, role='timed', kinds=('subtitle_srt',))`
-renders and prepares the SRT, then calls `Repository.attach_artifacts` (§3.4c)
-with `role='timed'`, `revision_id=R1`, `expected_revision_id=R1`,
-`expected_version=<read value>`. Committed post-state: a new `published` SRT row
+`ExportService.repair_exports(…, revision_id=R1, role='timed',
+kinds=('subtitle_srt',))` renders and prepares the SRT (write-free), then calls
+`Repository.attach_artifacts` (§3.4c) **once** with `role='timed'`,
+`revision_id=R1`, `expected_revision_id=R1`,
+`expected_version=<observed value>`. It never calls `select_revision`, so this
+case and W7 differ by the command chosen, not by their arguments — the same
+`(public_id, R1, role, kinds)` tuple appears in both, and only the caller's choice
+decides whether a pointer moves. Committed post-state: a new `published` SRT row
 for `R1` at `generation=max+1`; **`current_revision_id` is still `R2`**,
 `timed_revision_id` is still `R1`, no revision row was created,
 `jobs.status` unchanged, `artifact_repair` event, `row_version+1`. Counter-check
@@ -1540,7 +1658,7 @@ moved to `R4` while the SRT was rendering, `attach_artifacts` returns
 orphan (§5.3) — never attached to a revision that is no longer timed-authoritative.
 
 **W10 — Concurrent pointer change during export preparation (finding 2,
-third acceptance walkthrough).** Pre-state as W9. `ensure_exports` spends time
+third acceptance walkthrough).** Pre-state as W9. `repair_exports` spends time
 rendering `R1`'s SRT; meanwhile an editor commits `commit_edit_revision` producing
 `R5`, moving `current_revision_id` to `R5` and `row_version+1`. The repair's
 `attach_artifacts` then fails on `expected_version` →
@@ -1562,3 +1680,18 @@ database created; `finalize_success`, `commit_edit_revision`, `select_revision` 
 safety, migration correctness, filesystem durability, backup/restore and
 deployment regression-freedom remain **unvalidated** and are explicitly out of
 this task's claims.
+
+Three evidence categories are kept separate and none of them substitutes for
+another:
+
+1. **`DECLARATION VALIDATION`** — `tests/test_sqlite_record_declarations.py`
+   materializes every `python` block of `records.md` as one module, resolves each
+   annotation, and constructs the command records. It proves the declarations are
+   materializable; it proves nothing about a repository that does not exist yet.
+2. **`ROUTE CHARACTERIZATION`** — `tests/test_sqlite_contracts.py` records what
+   the *current* app returns. It is not a test of the future SQLite routes.
+3. **`SYNTHETIC FIXTURE SHAPE`** — hand-authored JSON whose only claim is that it
+   parses into the shapes above.
+
+The worker-safety sequences (W8 and §3.7) are required *implementation-stage*
+tests for tasks 02/05. Task 01 states the requirement; it does not simulate it.
