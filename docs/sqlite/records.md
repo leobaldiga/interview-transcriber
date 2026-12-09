@@ -21,19 +21,25 @@ from typing import Any, ClassVar, Final, Generic, Literal, TypeVar, Union
 
 and every block that follows is appended to it in document order. This is checked
 mechanically, not asserted: `tests/test_sqlite_record_declarations.py` extracts the
-blocks, prepends that header, executes the result, and resolves every annotation
-with `typing.get_type_hints`, so a required-after-default field, an undefined
-referenced type, or a broken sentinel fails the test suite instead of being
-discovered by task 02. Two conventions follow from that: forward references inside
+blocks, prepends that header, executes the result, resolves every annotation on
+both the record **and** the exception declarations with `typing.get_type_hints`,
+constructs every record from its required fields and every domain error through
+its documented constructor, so a required-after-default field, an undefined
+referenced type, a broken sentinel, or an exception whose `__init__` does not
+expose its declared attributes fails the test suite instead of being discovered by
+task 02. Two conventions follow from that: forward references inside
 annotations are legal (`from __future__ import annotations` makes them strings),
 and any name a declaration references must be declared in this file.
 
 Conventions used below
 
 - `T | None = None` means the field is optional and defaults to absent.
-- Every declaration is an ordinary `@dataclass(frozen=True)` — no keyword-only
-  dataclasses — so required fields must precede defaulted ones. `FinalizeSuccess`
-  broke that rule; the validation test now catches it for the whole file.
+- Every *record* declaration is an ordinary `@dataclass(frozen=True)` — no
+  keyword-only dataclasses — so required fields must precede defaulted ones.
+  `FinalizeSuccess` broke that rule; the validation test now catches it for the
+  whole file. Domain errors are the exception to that convention: they are plain
+  `Exception` subclasses with an explicit `__init__` (§6), which is why ordering
+  does not constrain them.
 - "Omitted" vs "explicit `None`" (§3.4) is expressed with a real sentinel class,
   not `object()`: `UnsetType` has no instances other than `Unset`, so a type
   checker can exclude it from normal values. See §6.
@@ -606,26 +612,69 @@ class Cursor:
     ordinal: int | None = None
     filter_hash: str | None = None        # rejects a cursor reused on new filters
 
+# Typed domain errors. One construction scheme for all six: `code` and `message`
+# are the two required inputs (positional or keyword); every subtype detail is
+# keyword-only with the default shown, so an instance built through this
+# interface always exposes the attributes it declares. These are plain
+# `Exception` subclasses, not dataclasses, so the required-before-default rule
+# does not apply to them -- but they are materialized by the declaration test
+# too, which constructs each one and asserts code/message/detail/str().
 class DomainError(Exception):
-    code: str
-    message: str
+    code: str                             # stable machine-readable code (§6.2)
+    message: str                          # human text; also Exception.args[0]
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+    def __str__(self) -> str:             # "<code>: <message>"
+        return f"{self.code}: {self.message}"
 
 class ValidationError(DomainError):       # -> 400
-    field: str | None = None
+    field: str | None                     # offending caller-supplied field, if one
+    def __init__(self, code: str, message: str, *,
+                 field: str | None = None) -> None:
+        super().__init__(code, message)
+        self.field = field
 
 class NotFound(DomainError):              # -> 404
-    entity_kind: str | None = None
-    entity_id: str | None = None
+    entity_kind: str | None               # "job", "revision", "artifact", ...
+    entity_id: str | None                 # the id that was searched for
+    def __init__(self, code: str, message: str, *,
+                 entity_kind: str | None = None,
+                 entity_id: str | None = None) -> None:
+        super().__init__(code, message)
+        self.entity_kind = entity_kind
+        self.entity_id = entity_id
 
 class Conflict(DomainError):              # -> 409
-    current: str | None = None            # e.g. current_revision_id on staleness
+    current: str | int | None             # observed conflicting value: a revision
+                                          # id on staleness, jobs.row_version on
+                                          # stale_job, None when there is none
+    detail: tuple[str, ...]               # offending ids, e.g. the unresolved runs
+                                          # named by worker_unconfirmed (§3.7)
+    def __init__(self, code: str, message: str, *,
+                 current: str | int | None = None,
+                 detail: tuple[str, ...] = ()) -> None:
+        super().__init__(code, message)
+        self.current = current
+        self.detail = detail
 
 class StorageError(DomainError):          # -> 500, path/publication problems
-    root_id: str | None = None
-    relative_path: str | None = None
+    root_id: str | None                   # configured root, if the path has one
+    relative_path: str | None             # path inside that root, POSIX form
+    def __init__(self, code: str, message: str, *,
+                 root_id: str | None = None,
+                 relative_path: str | None = None) -> None:
+        super().__init__(code, message)
+        self.root_id = root_id
+        self.relative_path = relative_path
 
 class StorageUnavailable(DomainError):    # -> 503, retryable or operator action
-    retryable: bool = False               # busy/locked True; full/readonly/corrupt False
+    retryable: bool                       # busy/locked True; full/readonly/corrupt False
+    def __init__(self, code: str, message: str, *,
+                 retryable: bool = False) -> None:
+        super().__init__(code, message)
+        self.retryable = retryable
 
 # Precondition sentinel (§3.4): "omitted" must differ from "explicit None".
 class UnsetType:
@@ -719,6 +768,20 @@ requirements:
 interchangeable: only the first asserts that a writer exists. A database-only
 predicate can never raise `worker_still_running`, because a terminal row is not
 evidence of a live process (§3.7).
+
+**Construction (one scheme, §6).** Every domain error is built as
+`Type(code, message, **details)`: `code` and `message` are required and accepted
+positionally or by keyword, details are keyword-only with the defaults declared
+above, and the constructor sets each attribute so an instance always exposes what
+it declares. There is no default `code` — a condition without a code in this table
+is an incomplete contract, not a generic error. `str(err)` renders
+`"<code>: <message>"`, and `err.message` is the same text that
+`Exception.args[0]` carries, so the existing `{"detail": "..."}` bodies can be
+produced from the typed error without re-deriving the message. `Conflict.current`
+holds the observed conflicting value (a revision id for `stale_revision`, a
+`jobs.row_version` integer for `stale_job`); `Conflict.detail` carries the
+offending identifiers as a tuple, e.g. `detail=('run1',)` for
+`worker_unconfirmed` (§3.7, §17 W8).
 
 Existing HTTP error bodies keep their current shape
 (`{"detail": "..."}`); the typed errors above are the internal layer that

@@ -1617,7 +1617,7 @@ Pre-state: job with `current_run_id=run1`; `run1.status='interrupted'`,
 (recovery could not prove the writer died); `run1.provenance='runtime'`.
 Filesystem: no action in this walkthrough — the danger *is* inaction. Attempt 1:
 `create_run` (§3.7 point 1) evaluates `may_still_write(:job)` → true →
-`Conflict{code:'worker_unconfirmed', detail:{runs:['run1']}}` (a database-only
+`Conflict{code:'worker_unconfirmed', detail:('run1',)}` (a database-only
 predicate cannot raise `worker_still_running`, §records 6.2); no Run 2 row
 exists, so the "newer confirmed run hides an older unresolved one" state is
 unreachable through the retry path at all. Attempt 2 (the state the review asked
@@ -1686,8 +1686,11 @@ another:
 
 1. **`DECLARATION VALIDATION`** — `tests/test_sqlite_record_declarations.py`
    materializes every `python` block of `records.md` as one module, resolves each
-   annotation, and constructs the command records. It proves the declarations are
-   materializable; it proves nothing about a repository that does not exist yet.
+   annotation on the records **and** on the domain errors, constructs every record
+   from its required fields, and constructs every domain error through the §6
+   scheme (asserting `code`, `message`, subtype details, defaults and `str()`). It
+   proves the declarations are materializable and that the shared errors expose
+   what they declare; it proves nothing about a repository that does not exist yet.
 2. **`ROUTE CHARACTERIZATION`** — `tests/test_sqlite_contracts.py` records what
    the *current* app returns. It is not a test of the future SQLite routes.
 3. **`SYNTHETIC FIXTURE SHAPE`** — hand-authored JSON whose only claim is that it

@@ -8,8 +8,11 @@ every annotation, and constructs every record, so that
 * a required field declared after a defaulted one (``FinalizeSuccess`` used to
   fail this way with ``TypeError: non-default argument follows default
   argument``),
-* an annotation naming a type that the document never declares, or
-* a broken sentinel,
+* an annotation naming a type that the document never declares,
+* a broken sentinel, or
+* a domain error whose constructor does not initialize the attributes it
+  declares (``records.md`` §6 used to declare annotation-only attributes, which
+  makes ``DomainError(code=..., message=...)`` a ``TypeError``),
 
 fails here instead of being discovered by task 02.
 
@@ -40,9 +43,8 @@ _BLOCK = re.compile(r"^```python\n(.*?)^```", re.M | re.S)
 # Declared in records.md §1 and augmented in later rounds; the set is asserted so
 # a block cannot silently disappear from the document.
 EXPECTED_DECLARATIONS = {
-    # §1 enums / errors
-    "JobStatus", "RevisionOrigin", "Conflict", "NotFound",
-    "ValidationError", "StorageError",
+    # §1 enums
+    "JobStatus", "RevisionOrigin",
     # §2 inputs and stored records
     "JobDraft", "RunDraft", "RunResult", "Job", "JobSummary",
     "JobEventDraft", "Run", "TranscriptRevision", "SegmentDraft", "Segment",
@@ -63,6 +65,23 @@ EXPECTED_DECLARATIONS = {
     "Page", "Cursor", "JobQuery", "SegmentQuery", "RevisionPrecondition",
     "UnsetType", "UNSET", "VersionPrecondition", "WorkerProbe", "WorkerClaim",
     "RecoveryReport", "OperatorConfirmation",
+    # §6 typed domain errors, one construction scheme
+    "DomainError", "ValidationError", "NotFound", "Conflict", "StorageError",
+    "StorageUnavailable",
+}
+
+# §6 declares one construction scheme for the whole taxonomy: ``code`` and
+# ``message`` are required, every subtype detail is keyword-only with a default,
+# and the constructor must set each declared attribute. The mapping is the
+# attribute set each type adds beyond ``DomainError``; the test asserts both the
+# defaults (constructed with code/message only) and populated details.
+ERROR_DETAIL_ATTRIBUTES = {
+    "DomainError": (),
+    "ValidationError": ("field",),
+    "NotFound": ("entity_kind", "entity_id"),
+    "Conflict": ("current", "detail"),
+    "StorageError": ("root_id", "relative_path"),
+    "StorageUnavailable": ("retryable",),
 }
 
 
@@ -122,16 +141,103 @@ def test_document_materializes_as_a_module(records, dataclasses_in) -> None:
     assert len(dataclasses_in) >= 40, sorted(dataclasses_in)
 
 
-def test_every_annotation_resolves(dataclasses_in) -> None:
+def test_every_declaration_annotation_resolves(records, dataclasses_in) -> None:
     """``from __future__ import annotations`` makes annotations lazy, so a missing
-    shared type would otherwise go unnoticed. Force resolution on every record."""
+    shared type would otherwise go unnoticed. Force resolution on every record
+    **and** on every domain error — the errors are annotated too, and this test
+    used to cover only dataclasses while the document claimed "every annotation".
+    """
+    errored = {name: getattr(records, name) for name in ERROR_DETAIL_ATTRIBUTES}
+    targets = dict(dataclasses_in)
+    targets.update(errored)
+
     unresolved: list[str] = []
-    for name, cls in sorted(dataclasses_in.items()):
+    for name, cls in sorted(targets.items()):
         try:
             typing.get_type_hints(cls)
         except Exception as exc:  # NameError, TypeError, ...
             unresolved.append(f"{name}: {type(exc).__name__}: {exc}")
     assert unresolved == [], "unresolved annotations:\n" + "\n".join(unresolved)
+
+
+def test_every_domain_error_constructs_through_the_documented_scheme(records) -> None:
+    """One scheme for the taxonomy: ``Type(code, message, **details)``.
+
+    ``code``/``message`` are required (positional or keyword), details are
+    keyword-only with the declared defaults, and every attribute the class
+    declares is actually set on the instance. Annotation-only declarations —
+    the pre-correction shape — fail this test with ``TypeError``.
+    """
+    problems: list[str] = []
+    for name, detail_names in ERROR_DETAIL_ATTRIBUTES.items():
+        cls = getattr(records, name)
+        try:
+            minimal = cls("some_code", "some message")
+        except Exception as exc:
+            problems.append(f"{name}(code, message): {type(exc).__name__}: {exc}")
+            continue
+
+        # Required inputs, in both accepted forms.
+        if (minimal.code, minimal.message) != ("some_code", "some message"):
+            problems.append(f"{name}: code/message not set from the constructor")
+        if cls(code="kw_code", message="kw message").code != "kw_code":
+            problems.append(f"{name}: keyword construction disagrees")
+        if str(minimal) != "some_code: some message":
+            problems.append(f"{name}: str() = {str(minimal)!r}")
+        if minimal.args != ("some message",):
+            problems.append(f"{name}: Exception.args = {minimal.args!r}")
+
+        # Every declared attribute exists on the instance, including defaults.
+        declared = set(typing.get_type_hints(cls))
+        missing = sorted(n for n in declared if not hasattr(minimal, n))
+        if missing:
+            problems.append(f"{name}: declared but unset attributes {missing}")
+        unset_by_constructor = sorted(n for n in detail_names if n not in vars(minimal))
+        if unset_by_constructor:
+            problems.append(
+                f"{name}: defaulted details not initialized {unset_by_constructor}"
+            )
+
+    assert problems == [], "domain errors that violate the scheme:\n" + "\n".join(problems)
+
+
+def test_domain_error_details_carry_their_documented_values(records) -> None:
+    """The subtype details named in §6.2 are populated, not merely declared."""
+    assert records.ValidationError(
+        "invalid_field", "bad title", field="title"
+    ).field == "title"
+    assert records.ValidationError("c", "m").field is None
+
+    missing = records.NotFound("not_found", "no such job", entity_kind="job", entity_id="job_1")
+    assert (missing.entity_kind, missing.entity_id) == ("job", "job_1")
+    assert records.NotFound("c", "m").entity_kind is None
+
+    stale = records.Conflict("stale_revision", "stale", current="R2")
+    assert stale.current == "R2"
+    assert records.Conflict("c", "m").current is None
+    # ``stale_job`` reports jobs.row_version, an int, not a revision id (§6.2).
+    assert records.Conflict("stale_job", "stale", current=7).current == 7
+    unconfirmed = records.Conflict("worker_unconfirmed", "unproven", detail=("run1",))
+    assert unconfirmed.detail == ("run1",)
+    assert records.Conflict("c", "m").detail == ()
+
+    storage = records.StorageError(
+        "path_missing", "gone", root_id="root_1", relative_path="jobs/job_1/rev_1/x.srt"
+    )
+    assert (storage.root_id, storage.relative_path) == (
+        "root_1",
+        "jobs/job_1/rev_1/x.srt",
+    )
+    assert records.StorageError("c", "m").relative_path is None
+
+    assert records.StorageUnavailable("busy", "locked", retryable=True).retryable is True
+    assert records.StorageUnavailable("c", "m").retryable is False
+
+    # Every error is one taxonomy rooted at DomainError, so the HTTP mapping
+    # (400/404/409/500/503 in §6) stays derivable from the type alone.
+    for name in ERROR_DETAIL_ATTRIBUTES:
+        assert issubclass(getattr(records, name), records.DomainError), name
+        assert issubclass(getattr(records, name), Exception), name
 
 
 def test_every_record_is_constructible_from_its_required_fields(dataclasses_in) -> None:
@@ -172,6 +278,15 @@ def test_finalize_success_keeps_expected_version_required_and_last_required(
         or f.default_factory is not dataclasses.MISSING
     )
     assert names.index("expected_version") < first_default, names
+
+    # "last required" in the literal sense the name claims: ``expected_version``
+    # is the final field that may not be omitted.
+    required = [
+        f.name
+        for f in fields
+        if f.default is dataclasses.MISSING and f.default_factory is dataclasses.MISSING
+    ]
+    assert required[-1] == "expected_version", required
 
     with pytest.raises(TypeError):
         cls(  # type: ignore[call-arg]

@@ -138,9 +138,13 @@ not fault-injection results.
   create Run 2 (the one-open-run index does not block it, because Run 1 already has
   `ended_at_us`), Run 2 could complete with its own confirmation, and deletion
   would inspect only Run 2 while Run 1's writer might still be alive. Resolution:
-  one named predicate, `may_still_write(job) = EXISTS(run: ended_at_us IS NOT NULL
-  AND worker_stopped_at_us IS NULL)`, evaluated over **every** run of the job
-  inside the retry-insert, worker-claim and deletion transactions. Confirmation is
+  one named predicate, canonical in `contracts.md` §3.7 (SQL in §9.4), evaluated
+  over **every** run of the job inside the retry-insert, worker-claim and deletion
+  transactions:
+  `provenance='runtime' AND ended_at_us IS NOT NULL AND worker_stopped_at_us IS NULL
+  AND status <> 'queued'`. (An earlier draft of this section printed only
+  `ended_at_us IS NOT NULL AND worker_stopped_at_us IS NULL`; that fragment is
+  superseded — it dropped `provenance` and `status`.) Confirmation is
   never copied between runs, so a newer attempt cannot clear an older block. Run
   provenance is typed (`runtime` vs `legacy_import`): imported historical rows
   cannot still write and need no `worker_stopped_at_us`, so a legacy job stays
@@ -229,6 +233,58 @@ not fault-injection results.
   claim/spawn/PID crash windows, provenance-based import exclusion, and
   newer-run-cannot-hide-older-run.
 
+## Fifth contract-review revisions (findings 1–4)
+
+- **Domain errors now have one construction scheme that a test enforces
+  (`records.md` §6, `tests/test_sqlite_record_declarations.py`).** `§6` declared
+  the six error types with annotated attributes only
+  (`class DomainError(Exception): code: str; message: str`). Such a class defines
+  no `__init__`, so `DomainError(code=..., message=...)` raises `TypeError` and
+  an instance built through the documented form never exposes `code`/`message` —
+  verified directly before the fix. Every downstream task would have had to
+  invent its own constructor. Fixed with one minimal scheme, no framework and no
+  new dependency: `code` and `message` are required (positional or keyword),
+  each subtype's details are keyword-only with the default shown
+  (`Conflict.current`, `Conflict.detail`, `ValidationError.field`,
+  `NotFound.entity_kind`/`entity_id`, `StorageError.root_id`/`relative_path`,
+  `StorageUnavailable.retryable`), the constructor assigns every declared
+  attribute, `str(err)` renders `"<code>: <message>"` and `Exception.args[0]` is
+  the message. The taxonomy and HTTP mapping (400/404/409/500/503) are unchanged.
+  The declaration test now resolves annotations on the exception classes as well
+  as the records, constructs all six errors through that interface, asserts
+  `code`/`message`/details/defaults/`str()`, and checks every type is a
+  `DomainError` subclass. A mutation check (restoring the annotation-only
+  declarations) fails two of the new tests with
+  `TypeError: ValidationError() takes no keyword arguments`.
+- **The obsolete worker-safety formula is gone from the handoff (§3.7/§9.4
+  canonical).** `tasks/01-contracts.md` still carried
+  `may_still_write(job) = EXISTS(run WHERE ended_at_us IS NOT NULL AND
+  worker_stopped_at_us IS NULL)`, which omits `provenance`, omits
+  `status <> 'queued'` and says nothing about open runs. It is now struck through
+  and marked superseded, with the canonical definition cited from `contracts.md`
+  §3.7 and §9.4 instead of a second maintained copy, and the distinctions the
+  handoff must keep (per-job vs global claim, open vs terminal-unconfirmed,
+  claim target vs other blocking runs, runtime vs `legacy_import`, positive PID
+  evidence vs unproven liveness) written out. This section and
+  `tasks/01-contracts.md` were the two places that reproduced the fragment.
+- **"Last required field" is now asserted, not implied.** Renaming was not
+  needed: the test keeps its name and states both claims — `expected_version`
+  precedes the first defaulted field and is the final field whose default is
+  `MISSING`. Field order and optionality are unchanged.
+- **Bounded consistency audit (no redesign).** Checked `§3.4c`/`§5.5` (repair vs
+  selection, empty preparation, role-specific pointer checks, races), `§3.7`/
+  `§9.4` (global blocking, claim/spawn/PID windows), `§6` (signatures against
+  `records.md`) and `§17` W7/W9/W10 (command choice, transaction count, caller
+  preconditions). Findings: repair never selects, selection never calls a
+  committing repair helper, preparation never re-bases the selecting caller's
+  expectations, and run-audio repair stays out of scope
+  (`AttachmentRole = Literal['current_text','timed']`, `ArtifactRole` keeps
+  `run_audio` for reads). One stale shape did surface — `Conflict{..., detail:
+  {runs: ['run1']}}` in §17 W8 was a JSON-ish mapping where the declared field is
+  a tuple — and was corrected to `detail=('run1',)`. No new architectural
+  conflict was found; nothing here is a functional test of the declared
+  interfaces.
+
 ## Current validation and limitations
 
 - Focused source inspection completed for app persistence/API code, worker IPC,
@@ -238,14 +294,14 @@ not fault-injection results.
 - Characterization tests executed on Linux, Python 3.14.7, pytest 9.2.0, FastAPI
   0.165.2, from the repository virtualenv, for this revision:
   `.venv/bin/python -m pytest tests/test_sqlite_contracts.py -v` → **8 passed,
-  0 failed, 0 skipped** (0.23s), 3 warnings.
+  0 failed, 0 skipped** (0.24s), 3 warnings.
 - Declaration validation, a separate evidence category (it imports no application
   module, opens no database and writes nothing):
   `.venv/bin/python -m pytest tests/test_sqlite_record_declarations.py -q` →
-  **11 passed, 0 failed, 0 skipped** (0.03s), 0 warnings.
+  **13 passed, 0 failed, 0 skipped** (0.04s), 0 warnings.
 - Full existing suite, same interpreter and environment:
-  `.venv/bin/python -m pytest tests/ -q` → **272 passed, 0 failed, 0 skipped,
-  0 errors** (3.78s), 4 warnings.
+  `.venv/bin/python -m pytest tests/ -q` → **274 passed, 0 failed, 0 skipped,
+  0 errors** (4.06s), 4 warnings.
 - Warnings are all pre-existing and unrelated to this change: `app.py:411` and
   `fastapi/applications.py` `on_event` deprecations, a `starlette.testclient`
   `httpx2` deprecation, and a `pydantic_settings` incomplete-field-definition
@@ -270,14 +326,16 @@ not fault-injection results.
   and `app.UPLOAD_DIR` are redirected to a temporary root before the test
   client's startup event runs, so no real jobs index is read or rewritten and no
   repository `outputs/` pollution appears after a run.
-- **A fresh base-branch baseline was captured for this revision.** A detached
-  worktree at `feature/sqlite` = `c082af7b6f0ae5e24e32b5e9b56be857b6826686` was
+- **A fresh base-branch baseline was captured for the previous review round**
+  (base unchanged since: `feature/sqlite` is still `c082af7`, so it is not
+  re-run here and is labelled prior evidence). A detached worktree at `feature/sqlite` = `c082af7b6f0ae5e24e32b5e9b56be857b6826686` was
   created (`git worktree add --detach`) and the same virtualenv interpreter was
   run against it: **252 passed, 1 skipped, 0 failed** (0.75s), 4 warnings. The
   skip is `tests/test_app_compute.py:344` (no worker interpreter in this sandbox),
   which is why the earlier symlinked-venv measurement read 253 passed. The task
-  branch at this revision is 272 passed / 0 failed / 0 skipped; the difference is
-  the +11 declaration-validation tests, and no base test regressed. The worktree
+  branch at this revision is 274 passed / 0 failed / 0 skipped; the difference is
+  the +13 declaration-validation tests and the +8 route-characterization tests,
+  and no base test regressed. The worktree
   was removed afterwards; no branch was modified.
 - Drift detection for the declaration test was verified by mutation: moving
   `expected_version` back below `observed_compute_json` in `records.md`
@@ -285,6 +343,14 @@ not fault-injection results.
   (the materialization fixture is shared); the file was restored from a copy and
   the suite returned to green. This is the same class of check used for the
   `words-response.json` mutation.
+- Second declaration mutation check, for the §6 error scheme: restoring the
+  annotation-only declarations (`class ValidationError(DomainError): field: str |
+  None = None`, no `__init__`) failed
+  `test_every_domain_error_constructs_through_the_documented_scheme` and
+  `test_domain_error_details_carry_their_documented_values` with
+  `TypeError: ValidationError() takes no keyword arguments` (2 failed, 11 passed
+  at that moment); the file was restored from a copy and the suite returned to
+  green at 13 passed.
 - This is a source audit, not a deployment/data audit. No live filesystem,
   real interview, backup, cross-platform runtime, lock-contention, disk-full,
   migration, or crash-recovery behavior was exercised. The SQLite designs in
