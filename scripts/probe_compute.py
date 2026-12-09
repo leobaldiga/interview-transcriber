@@ -240,8 +240,11 @@ def probe_pyannote_smoke(device: dict, hf_token: str, audio_path: str | None) ->
     from pyannote.audio.core.task import Problem, Resolution, Specifications
 
     with torch.serialization.safe_globals([TorchVersion, Specifications, Problem, Resolution]):
-        pipeline = Pipeline.from_pretrained(
-            "pyannote/speaker-diarization-3.1", use_auth_token=hf_token
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+        import pyannote_artifacts
+
+        pipeline = pyannote_artifacts.load_pyannote_pipeline(
+            Pipeline, use_auth_token=hf_token
         )
     pipeline.to(torch.device("cuda:0" if device.get("backend") == "cuda" else "cpu"))
     diarization = pipeline(audio_path)

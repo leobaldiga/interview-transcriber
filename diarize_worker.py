@@ -19,6 +19,8 @@ import typing
 import typing_extensions
 import warnings
 
+import pyannote_artifacts
+
 warnings.filterwarnings("ignore", message=".*MPEG_LAYER_III.*")
 
 
@@ -162,9 +164,8 @@ def main():
             )
         print(f"[diarize_worker] Loading pyannote on {device}...", file=sys.stderr, flush=True)
 
-        pipeline = Pipeline.from_pretrained(
-            "pyannote/speaker-diarization-3.1",
-            use_auth_token=hf_token,
+        pipeline = pyannote_artifacts.load_pyannote_pipeline(
+            Pipeline, use_auth_token=hf_token
         )
         pipeline.to(torch.device(device))
 
