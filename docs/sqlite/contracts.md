@@ -161,7 +161,7 @@ cascade entirely and drive deletion through §4.
 | At most one open attempt per job | SQL: partial unique index `ux_runs_one_open` |
 | **No run of a job may still write** while a retry is created or its outputs are cleaned up | Repository rule (§3.7, §4.3, §9.4): `NOT EXISTS (SELECT 1 FROM runs r WHERE r.job_id = :job AND may_still_write(r))`, evaluated **inside** the retry-insert and the deletion transactions. Never narrowed to `current_run_id` or to the latest attempt. |
 | A newer attempt cannot clear or hide an older attempt's unresolved worker safety | Falls out of the same per-job `NOT EXISTS`: completing Run 2 leaves Run 1's row untouched, and Run 1 keeps satisfying `may_still_write` until `worker_stopped_at_us` is set |
-| The single GPU worker slot is not reused while any run's liveness is unresolved | Repository rule, executed in the same transaction that claims the worker: `NOT EXISTS (SELECT 1 FROM runs r WHERE may_still_write(r))` over **all** jobs (§9.4) |
+| The single GPU worker slot is not reused while any run's liveness is unresolved | Repository rule inside the claiming transaction: the §3.7 point 2 claim gate, i.e. `may_still_write` over **all** jobs **plus** every open `status<>'queued'` runtime run, excluding the queued run being claimed (§9.4) |
 | Execution outcome and transcript selection are independent facts | `jobs.status` follows the latest attempt's execution state (§9.1); a pointer change never rewrites it. A `failed` latest attempt stays `failed` when an older revision is selected. |
 | Segment ordinals are contiguous from 0 in a timed revision | Repository validation (gap check on insert batch) |
 | Timed revision ⇒ every segment has `start_s`/`end_s`; text-only ⇒ no segments and `text_body` set | SQL `CHK` on `transcript_revisions` + repository validation on segment batch |
@@ -530,7 +530,25 @@ deletable while a crashed runtime run from today is not.
 2. **Worker claim / single-GPU-worker slot** (§9.4 claim). The same predicate is
    evaluated **globally**, over all jobs, in the claiming transaction: a worker
    slot is not handed out while any run anywhere has unproven liveness. The
-   process-liveness check is the runtime part: the claim does a `kill(pid, 0)` /
+   global form additionally covers **open** runs, which the per-job
+   `ux_runs_one_open` index cannot speak for across jobs — an open
+   `status<>'queued'` runtime run is a writer by definition, and an open run that
+   died before recording `worker_pid` must not free the slot (test (f) below).
+   The eligible claim target itself is `status='queued'`, so it is excluded by
+   the `status <> 'queued'` term and can never block its own claim:
+
+   ```sql
+   -- the claim gate: may_still_write over all jobs, plus every open writer
+   NOT EXISTS (
+       SELECT 1 FROM runs r
+        WHERE r.provenance = 'runtime'
+          AND r.status <> 'queued'                     -- excludes the target itself
+          AND (r.ended_at_us IS NULL                    -- open: a writer may exist
+               OR r.worker_stopped_at_us IS NULL)      -- terminal: liveness unproven
+   )
+   ```
+
+   The process-liveness check is the runtime part: the claim does a `kill(pid, 0)` /
    process-table probe of every `runs.worker_pid` with
    `worker_stopped_at_us IS NULL`, and if any probe says "alive or unknowable"
    the claim fails closed. A DB row that is terminal is not evidence; the PID
@@ -1250,15 +1268,16 @@ none of them writes another run's proof:
 | operator confirmation | 02, gated by **Q11** | `operator_confirmation` row | that run's `worker_stopped_at_us` with `confirmed_by`/`confirmed_at_us` |
 
 **Runtime enforcement of the single-GPU-worker guarantee.** The one-open-run
-index says nothing about a terminal row whose writer is unresolved. The guarantee
+index is *per job*, so it says nothing about a terminal row whose writer is
+unresolved, nor about an open run belonging to a different job. The guarantee
 is preserved at the claim step: a worker slot is handed out only when
 
 ```sql
 NOT EXISTS (SELECT 1 FROM runs r
              WHERE r.provenance = 'runtime'
-               AND r.ended_at_us IS NOT NULL
-               AND r.worker_stopped_at_us IS NULL
-               AND r.status <> 'queued')
+               AND r.status <> 'queued'
+               AND (r.ended_at_us IS NULL            -- open writer (any job)
+                    OR r.worker_stopped_at_us IS NULL))   -- terminal, unproven
 ```
 
 holds over **all jobs**, not just the one being claimed, **and** every
@@ -1453,7 +1472,7 @@ belong to tasks 02–04 and 11 and require the SQLite implementation to exist.
 |---|---|
 | 02 — schema/repository | `storage/database.py`, `schema.py`, `repository.py`, typed records, constraint tests (composite FKs of §3.1), **`finalize_success`** (§3.5), **`commit_edit_revision`/`select_revision`/`attach_artifacts`** (§3.4a–c), **`create_run`/`claim_worker`/`authorize_deletion` with the §3.7 predicate**, `resolve_artifact` (§5.5), `mark_worker_stopped`. Depends on this review. |
 | 03 — importer | `storage/legacy_import.py`, normalized records/report schema, `provenance='legacy_import'` run rows. Importer only: no worker adapter, no `finalize_success`. Depends on 02. |
-| 04 — media roots/files | `storage/paths.py`, `files.py`, **`ArtifactService.prepare`** (filesystem only, no commit), no-clobber publication, cleanup (§4.2/§5.2). Drives `attach_artifacts` repairs. Depends on 02. |
+| 04 — media roots/files | `storage/paths.py`, `files.py`, **`ArtifactService.prepare`** (filesystem only, no commit), no-clobber publication, cleanup (§4.2/§5.2). Supplies the bytes that publication and the §3.4c repair commit then reference; it drives **no** repository command of its own. Depends on 02. |
 | 05 — jobs/queue | `services/jobs.py`, transitions (§9), **runtime worker adapter**, cancellation reaping, startup recovery, `claim_worker`, deletion tickets, one-process guard (§3.7 enforcement). Depends on 02, 04. |
 | 06 — transcript revisions | `services/transcripts.py`, structured + text-only revisions, speakers, preconditions and the three commands (§3.4). Depends on 02, 04. |
 | 07 — exports | `services/exports.py`: `render` → `PreparedArtifact`s, `prepare_exports` (write-free) and `repair_exports` (§5.5). Depends on 04, 06 (and 05 for run context). |

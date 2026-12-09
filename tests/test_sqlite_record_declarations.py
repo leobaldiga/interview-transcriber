@@ -240,6 +240,68 @@ def test_domain_error_details_carry_their_documented_values(records) -> None:
         assert issubclass(getattr(records, name), Exception), name
 
 
+def test_domain_error_code_and_message_cannot_be_omitted(records) -> None:
+    """Both required inputs are genuinely required — no default `code`, no
+    generic fallback error (§6, §6.2: a condition without a code is an incomplete
+    contract). Annotation-only declarations fail this too, since they reject every
+    argument."""
+    problems: list[str] = []
+    for name in ERROR_DETAIL_ATTRIBUTES:
+        cls = getattr(records, name)
+        for description, args, kwargs in (
+            ("no arguments", (), {}),
+            ("code only", ("only_code",), {}),
+            ("message keyword only", (), {"message": "m"}),
+            ("code keyword only", (), {"code": "c"}),
+        ):
+            try:
+                cls(*args, **kwargs)
+            except TypeError:
+                continue
+            except Exception as exc:  # wrong failure mode: not a signature error
+                problems.append(f"{name} ({description}) raised {type(exc).__name__}: {exc}")
+                continue
+            problems.append(f"{name} ({description}) was accepted")
+    assert problems == [], "domain errors accepting an incomplete construction:\n" + "\n".join(
+        problems
+    )
+
+
+def test_domain_error_details_are_keyword_only(records) -> None:
+    """Subtype details are declared keyword-only, so a positional detail cannot
+    be silently mapped onto the first detail field. ``DomainError`` itself admits
+    only ``code``/``message``, so a third positional argument must fail for every
+    type in the taxonomy."""
+    positional_details = {
+        "DomainError": ("extra",),
+        "ValidationError": ("title",),
+        "NotFound": ("job",),
+        "Conflict": ("R2",),
+        "StorageError": ("root_1",),
+        "StorageUnavailable": (True,),
+    }
+    assert set(positional_details) == set(ERROR_DETAIL_ATTRIBUTES)
+
+    problems: list[str] = []
+    for name, extra in positional_details.items():
+        cls = getattr(records, name)
+        try:
+            cls("some_code", "some message", *extra)
+        except TypeError:
+            continue
+        except Exception as exc:
+            problems.append(f"{name}: raised {type(exc).__name__}: {exc}")
+            continue
+        problems.append(f"{name}: accepted a positional detail {extra!r}")
+
+    # The same values *are* accepted as keywords, which is the documented form.
+    assert records.ValidationError("c", "m", field="title").field == "title"
+    assert records.Conflict("c", "m", current="R2").current == "R2"
+    assert records.StorageUnavailable("c", "m", retryable=True).retryable is True
+
+    assert problems == [], "\n".join(problems)
+
+
 def test_every_record_is_constructible_from_its_required_fields(dataclasses_in) -> None:
     """Construct each record positionally-with-keywords, supplying only the fields
     that have no default. ``None`` is a placeholder for constructibility, not a

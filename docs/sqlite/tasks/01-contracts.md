@@ -1,17 +1,19 @@
 # SQLite task 01: persistence audit and contracts
 
 Status: audit, contracts, typed record declarations, fixtures and route
-characterization tests delivered; revised across four contract-review rounds
+characterization tests delivered; revised across six contract-review rounds
 (deletion protocol, publication safety, ownership/concurrency invariants, typed
 shared records, real route characterization, all-runs worker safety, split
-repair-vs-selection interfaces, and a mechanically validated declaration set).
-Focused, declaration-validation and full suites executed fresh for this revision.
-Remains draft pending renewed contract review.
+repair-vs-selection interfaces, a mechanically validated declaration set, the
+domain-error construction scheme, and a full-source completion pass). Focused,
+declaration-validation and full suites executed fresh for this revision.
+Contract review of this task is closed at the head recorded in the PR; the
+remaining gates are the product decisions below, not missing definitions.
 Integration branch: feature/sqlite
 Task branch: task/sqlite-01-contracts
 PR base: feature/sqlite
-Dependencies: none. This task must be reviewed before dependent implementation
-begins. Task 02 is blocked on that review, not on missing definitions.
+Dependencies: none. Task 02 reads this contract as its input; it is not blocked
+on further definition work here.
 
 ## Agent instructions
 
@@ -91,7 +93,7 @@ timed job that receives a plaintext edit keeps serving its timed data (§10.1).
 
 | Finding | Resolution | Where |
 |---|---|---|
-| 1 — retry could bypass an unresolved-worker block | **The formula once printed here is superseded — do not implement it:** ~~`may_still_write(job) = EXISTS(run WHERE ended_at_us IS NOT NULL AND worker_stopped_at_us IS NULL)`~~ (it omits `provenance`, omits `status <> 'queued'`, and says nothing about open runs). The **canonical** definition is `contracts.md` §3.7, with its executable SQL in §9.4; read it there. Canonical semantics in one line: a run may still write when `provenance='runtime' AND ended_at_us IS NOT NULL AND worker_stopped_at_us IS NULL AND status <> 'queued'`, evaluated over **every** run of a job and never narrowed to `current_run_id`/the latest attempt. Preserve these distinctions when implementing: (a) **per-job** retry (`create_run`) and deletion (`authorize_deletion`) evaluate it over that job's runs, while the **global** worker-slot claim (`claim_worker`, §9.4) evaluates it over all jobs and only for the runs that are *not* the eligible claim target; (b) **open** runs block the claim through the open-run/`status` check and block retry because the job is already in flight — they are not what this predicate reports; (c) a **terminal-but-unconfirmed runtime** run is what this predicate reports, and it blocks retry, deletion, *and* the global claim; (d) `provenance='legacy_import'` can never still write and a never-launched `queued` run is closed with `worker_stopped_at_us` set, so legacy jobs stay deletable without asserting that an unknown historical worker stopped; (e) **positive** PID evidence is `Conflict{code:'worker_still_running'}` and is raised only on the claim path, while **unproven** liveness is `Conflict{code:'worker_unconfirmed'}` (§records §6.2) — the predicate itself is database-only and can never assert a live process. Enforced in three transactions: `create_run` (retry) rejects with `worker_unconfirmed`, `claim_worker` evaluates globally plus a PID probe and fails closed, `authorize_deletion` requires the predicate false before writing the tombstone. Confirmation is per run and never copied, so completing a newer Run 2 cannot clear Run 1's NULL; an audited `operator_confirmation` (Q11) is the only other way out. | `contracts.md` §3.7, §4.2–4.3, §9.1, §9.3–9.5, §17 W8; `records.md` `Run.provenance`, §6.2 |
+| 1 — retry could bypass an unresolved-worker block | The earlier one-line fragment that stood here was incomplete (no `provenance`, no `status <> 'queued'`, nothing about open runs) and is **superseded — do not implement it.** The one canonical definition is `contracts.md` §3.7, with the executable SQL for each of the three enforcement points in §3.7 points 1–2 and §9.4; this table keeps no second copy of it. Preserve these distinctions when implementing: (a) **per-job** retry (`create_run`) and deletion (`authorize_deletion`) evaluate the predicate over that job's runs, while the **global** worker-slot claim (`claim_worker`) evaluates a wider gate over all jobs that also covers open runs; (b) **open** runs block the claim by that open-run term and block retry because the job is already in flight — they are not what the per-job predicate reports; (c) a **terminal-but-unconfirmed runtime** run is what the per-job predicate reports, and it blocks retry, deletion, *and* the global claim; (d) `provenance='legacy_import'` can never still write and a never-launched `queued` run is closed with `worker_stopped_at_us` set, so legacy jobs stay deletable without asserting that an unknown historical worker stopped; (e) **positive** PID evidence is `Conflict{code:'worker_still_running'}` and is raised only on the claim path, while **unproven** liveness is `Conflict{code:'worker_unconfirmed'}` (`records.md` §6.2) — the predicate itself is database-only and can never assert a live process. Enforced in three transactions: `create_run` (retry) rejects with `worker_unconfirmed`, `claim_worker` evaluates the global gate plus a PID probe and fails closed, `authorize_deletion` requires the per-job predicate false before writing the tombstone. Confirmation is per run and never copied, so completing a newer Run 2 cannot clear Run 1's NULL; an audited `operator_confirmation` (Q11) is the only other way out. | `contracts.md` §3.7, §4.2–4.3, §9.1, §9.3–9.5, §17 W8; `records.md` `Run.provenance`, §6.2 |
 | 2 — edit creation, historical selection and export repair were one conflated command | Split into three atomic commands with distinct input records and preconditions: `commit_edit_revision` (`EditRevision`: creates a revision, optionally selects it), `select_revision` (`SelectRevision`: existing revision only, pointer changes), `attach_artifacts` (`ArtifactAttachment`: no revision, no pointer change, repair only). Repair validates the **role's own** pointer — `timed_revision_id` for JSON/SRT, `current_revision_id` for TXT — so repairing R1's SRT after a plaintext save (`current_revision_id=R2`) succeeds and never reselects plaintext. Filesystem preparation stays outside the transaction; one repository call per user action; conflicts (`stale_job`, `stale_revision`, `artifact_target_mismatch`) roll back and leave rendered files as report-only orphans. `ExportService.prepare_exports` prepares without writing; only the explicitly chosen command moves a pointer (superseded in the fourth-review row below by the repair/selection split). | `contracts.md` §3.4a–3.4d, §5.5, §6, §17 W7/W9/W10; `records.md` `EditRevision`/`SelectRevision`/`ArtifactAttachment`/`RevisionOutcome` |
 | 3 — typed records lacked the identifiers the workflow needs | `timed_revision_id` carried on `JobDetail`, `JobSummary` and `RevisionOutcome` so split pointers are detectable without a detail read; `PreparedArtifact` names its `job_id`/`run_id`/`revision_id` and the commit validates that ownership transactionally; revision ids are allocated by `allocate_revision_id()` **before** filesystem preparation and carried through draft → preparation → commit so paths and rows cannot disagree; `FinalizeSuccess.expected_version` is required (no `= 0` default); `Unset` is a concrete single-instance `UnsetType` in `str | None | UnsetType` (`RevisionPrecondition`), never `object`. | `records.md`; `contracts.md` §5–6 |
 | 4A — row-version and status contradictions | `row_version` increments exactly once per successful logical mutation; an idempotent no-op returns the row unchanged without incrementing and writes no event. | `contracts.md` §3.1, §3.4d |
@@ -119,17 +121,38 @@ created, and no fault was injected.
 | Finding | Resolution | Where |
 |---|---|---|
 | 1 — §6 errors were annotation-only: no `__init__`, so `code`/`message` were never set and the documented keyword form raised `TypeError` | One declared construction scheme, no framework, no dependency: `Type(code, message, **details)` with `code` and `message` required (positional or keyword), every subtype detail keyword-only with a default, the constructor assigning each declared attribute, `str(err) == "<code>: <message>"` and `Exception.args[0]` carrying the message. Details: `ValidationError.field`, `NotFound.entity_kind`/`entity_id`, `Conflict.current`/`detail`, `StorageError.root_id`/`relative_path`, `StorageUnavailable.retryable=False`. Taxonomy and 400/404/409/500/503 mapping unchanged; classes stay plain `Exception` subclasses, not dataclasses. Declaration validation now resolves annotations on the exception declarations too (claim narrowed from "every annotation" to "every record and error annotation" on both sides), constructs all six errors, and asserts attributes/defaults/`str()`/subclassing. Mutation-checked by restoring the annotation-only shape (2 focused tests failed). | `records.md` §0, §6, §6.2; `tests/test_sqlite_record_declarations.py` |
-| 2 — the handoff still carried the obsolete `may_still_write` formula | The old row is struck through and marked superseded; the handoff now **references** the canonical definition (§3.7, SQL §9.4) instead of maintaining a second copy, and spells out the distinctions to preserve: per-job retry/delete checks vs. the global claim; open runs vs. terminal-but-unconfirmed runtime runs; the eligible claim target vs. other blocking runs; `runtime` vs `legacy_import` provenance; positive PID evidence (`worker_still_running`) vs. unproven liveness (`worker_unconfirmed`). No new worker protocol was invented. | `tasks/01-contracts.md` (row 1, both tables); `contracts.md` §3.7, §9.4 |
+| 2 — the handoff still carried the obsolete `may_still_write` formula | The obsolete fragment is **removed** and marked superseded rather than reproduced; the handoff now **references** the canonical definition (§3.7, SQL §9.4) instead of maintaining a second copy, and spells out the distinctions to preserve: per-job retry/delete checks vs. the global claim; open runs vs. terminal-but-unconfirmed runtime runs; the eligible claim target vs. other blocking runs; `runtime` vs `legacy_import` provenance; positive PID evidence (`worker_still_running`) vs. unproven liveness (`worker_unconfirmed`). No new worker protocol was invented. | `tasks/01-contracts.md` (row 1, both tables); `contracts.md` §3.7, §9.4 |
 | 3 — "last required field" was implied, not asserted | The test keeps its name and now asserts both: `expected_version` precedes the first defaulted field **and** is the final field whose default is `MISSING`. Field order and optionality untouched. | `tests/test_sqlite_record_declarations.py` |
 | 4 — bounded consistency audit requested | Audited §3.4c/§5.5, §3.7/§9.4, §6 against `records.md`, and §17 W7/W9/W10. Repair never selects; selection never calls a committing repair helper; preparation never re-bases caller expectations; run-audio repair stays out of scope. One stale shape found and fixed: §17 W8's `detail:{runs:['run1']}` (JSON-ish mapping) → `detail=('run1',)` per the declared tuple field. No new architectural decision was required. | `contracts.md` §17 W8; audit narrative in `persistence-audit.md` |
+
+### Sixth — completion review of the full source (this revision)
+
+The earlier reviews saw excerpts of `contracts.md`/`records.md`. This revision
+re-read every file in full and re-checked the four remaining areas end to end.
+
+| Area | Result |
+|---|---|
+| §3.4c / §5.5 — repair vs selection | Consistent: `attach_artifacts` mutates no pointer, selection = write-free `prepare_exports` + one `Repository.select_revision` and never `repair_exports`, empty preparation is a §3.4d no-op that still checks `row_version`, a selecting caller's expectations are never re-based, repair resolves the role's own pointer (split-pointer case W9), run-audio repair is rejected by `AttachmentRole`. No change required. |
+| §3.7 / §9.4 — worker claim gate | **One gap, corrected:** the global claim SQL ranged over terminal runs only (`ended_at_us IS NOT NULL`), so an open `transcribing` run in another job — including one that died before recording `worker_pid` — did not block a claim, contradicting §3.7 requirement (d)/(f) and the classification table. The gate is now stated once in §3.7 point 2 and §9.4 as `may_still_write` over all jobs **plus** every open `status<>'queued'` runtime run, with the queued claim target excluded by `status <> 'queued'`. `may_still_write(job)` itself, and the per-job retry/deletion checks, are unchanged. |
+| §6 against `records.md` | Types, nullability, defaults and single-owner transaction boundaries agree. **One drift, corrected:** the §14 row for task 04 still said it "drives `attach_artifacts` repairs"; repair belongs to task 07's `ExportService.repair_exports` (§3.4c, §6, `records.md` §7), so the row now says task 04 only prepares bytes and drives no repository command. |
+| §17 W7 / W9 / W10 | Follow the declared commands and preconditions; no expectation refresh, no conflation of selection/editing/repair. Design checks only, no functional claim. |
+
+Finishing changes in the same revision: the handoff and audit no longer reproduce
+a second "current" worker formula (they cite §3.7/§9.4 and keep the distinctions),
+and two negative declaration tests were added —
+`test_domain_error_code_and_message_cannot_be_omitted` and
+`test_domain_error_details_are_keyword_only` — with a mutation check for each
+(defaulting `code`/`message`; dropping `Conflict.__init__`'s `*,` marker). Neither
+correction alters a record shape, an interface signature, or a product decision.
 
 ### Tests run
 
 ```
 cd /opt/data/repos/interview-transcriber
 .venv/bin/python -m pytest tests/test_sqlite_contracts.py -v              # 8 passed, 3 warnings, 0.24s
-.venv/bin/python -m pytest tests/test_sqlite_record_declarations.py -q    # 13 passed, 0 warnings, 0.04s
-.venv/bin/python -m pytest tests/ -q                                      # 274 passed, 0 skipped, 4 warnings, 4.06s
+.venv/bin/python -m pytest tests/test_sqlite_record_declarations.py -q    # 15 passed, 0 warnings, 0.04s
+.venv/bin/python -m pytest tests/ -q                                      # 276 passed, 0 skipped, 4 warnings, 4.12s
+git diff --check                                                          # clean
 ```
 
 Python 3.14.7, pytest 9.2.0, FastAPI 0.165.2, Linux. Warnings are pre-existing
@@ -137,10 +160,12 @@ deprecations (`on_event`, `starlette.testclient`/`httpx2`,
 `pydantic_settings`). The base-branch baseline (**252 passed / 1 skipped / 0
 failed**, skip `tests/test_app_compute.py:344`, no worker interpreter) was
 captured with a detached worktree at `feature/sqlite` =
-`c082af7b6f0ae5e24e32b5e9b56be857b6826686` in the previous round; the base has
+`c082af7b6f0ae5e24e32b5e9b56be857b6826686` in an earlier round; the base has
 not moved since (`git ls-remote` re-checked this round), so it is labelled prior
-evidence rather than re-run. The branch collects 21 more tests than the base
-(8 route characterization + 13 declaration validation); no base test regressed.
+evidence rather than re-run. The branch collects 23 more tests than the base
+(8 route characterization + 15 declaration validation); no base test regressed.
+Counts quoted in earlier rounds of this document are prior runs, not evidence
+for this head.
 
 Three evidence categories are kept distinct and none substitutes for another:
 `DECLARATION VALIDATION` (the new file — materializability of
@@ -167,9 +192,10 @@ See `contracts.md` §15.
 "Unblocked" here means only "may begin against a declared contract", not "will
 work" — this document defines interfaces, it does not validate an implementation.
 
-- **02 (schema/repository)** — may start once this revision is reviewed. Owns
+- **02 (schema/repository)** — may begin; this contract is its input. Owns
   `finalize_success`, the three §3.4a–c commands, `create_run`/`claim_worker`/
-  `authorize_deletion` with the §3.7 predicate, `resolve_artifact`,
+  `authorize_deletion` with the §3.7 predicate **and the §3.7 claim gate
+  (including open runs)**, `resolve_artifact`,
   `mark_worker_stopped`, and must ship the §3.7 implementation-stage tests
   (including the all-runs and fail-closed claim cases).
 - **03 (importer)** — needs 02. Importer only; no worker adapter, no
@@ -191,5 +217,5 @@ work" — this document defines interfaces, it does not validate an implementati
 This task makes no claim of migration correctness, crash safety, process-lifecycle
 safety, filesystem durability, backup/restore validation, or deployment
 regression-freedom; no fault was injected and no SQLite database was created.
-Keep PR #17 draft until renewed contract review. Do not mark the audit complete
-merely because this task brief exists.
+The contract is review-closed at this head; the remaining gates are the product
+decisions above (Q1/Q2/Q6/Q7/Q9/Q11), not missing definitions.

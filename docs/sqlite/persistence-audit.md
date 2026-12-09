@@ -257,16 +257,14 @@ not fault-injection results.
   declarations) fails two of the new tests with
   `TypeError: ValidationError() takes no keyword arguments`.
 - **The obsolete worker-safety formula is gone from the handoff (§3.7/§9.4
-  canonical).** `tasks/01-contracts.md` still carried
-  `may_still_write(job) = EXISTS(run WHERE ended_at_us IS NOT NULL AND
-  worker_stopped_at_us IS NULL)`, which omits `provenance`, omits
-  `status <> 'queued'` and says nothing about open runs. It is now struck through
-  and marked superseded, with the canonical definition cited from `contracts.md`
-  §3.7 and §9.4 instead of a second maintained copy, and the distinctions the
-  handoff must keep (per-job vs global claim, open vs terminal-unconfirmed,
+  canonical).** `tasks/01-contracts.md` still carried an earlier one-line
+  `may_still_write` fragment that omitted `provenance`, omitted
+  `status <> 'queued'` and said nothing about open runs. The fragment is removed
+  rather than reproduced: the handoff now cites the canonical definition in
+  `contracts.md` §3.7 and §9.4 instead of maintaining a second copy, and the
+  distinctions it must keep (per-job vs global claim, open vs terminal-unconfirmed,
   claim target vs other blocking runs, runtime vs `legacy_import`, positive PID
-  evidence vs unproven liveness) written out. This section and
-  `tasks/01-contracts.md` were the two places that reproduced the fragment.
+  evidence vs unproven liveness) are written out.
 - **"Last required field" is now asserted, not implied.** Renaming was not
   needed: the test keeps its name and states both claims — `expected_version`
   precedes the first defaulted field and is the final field whose default is
@@ -285,23 +283,72 @@ not fault-injection results.
   conflict was found; nothing here is a functional test of the declared
   interfaces.
 
+## Completion review before merge (full source, not truncated)
+
+Read in full at the reviewed head (`ef8a2df`) rather than in the excerpts the
+earlier reviews saw: `contracts.md`, `records.md`, this audit,
+`tasks/01-contracts.md`, `sqlite-migration-plan.md` and both test modules.
+
+| Area | Conclusion |
+|---|---|
+| §3.4c / §5.5 repair vs selection | Repair sets no pointer (`attach_artifacts` step 6: "Both pointers are unchanged"); selection calls `prepare_exports` (write-free) then exactly one `Repository.select_revision` and never `repair_exports`; empty preparation is a no-op that still checks the version once (§3.4d, W7); each logical write is one `BEGIN IMMEDIATE`; the caller's captured expectations are never re-based by preparation (§3.4b); repair resolves the **role's own** pointer (W9's split-pointer case); run-audio repair is excluded by `AttachmentRole` and rejected in step 2/4. |
+| §3.7 / §9.4 worker claim gate | Per-job retry/deletion and the global claim stay distinct; the claim target cannot bypass blockers on other runs; claim/spawn/PID windows fail closed; `legacy_import` exclusion rests on the §16 quiesced boundary; a newer confirmed run cannot hide an older unresolved one; `worker_still_running` (positive PID) and `worker_unconfirmed` (unproven) stay separated. **One gap found and fixed** (below). |
+| §6 against `records.md` | Every cross-task input/output type is declared and reachable; required/default/nullable fields match the method semantics; errors have one construction and one serialization contract; transaction ownership is single-owner per command. **One drift found and fixed** (below). |
+| §17 W7 / W9 / W10 | Each follows the declared commands and preconditions, never refreshes a caller expectation, and never conflates selection, editing and repair. Design checks only — no functional claim. |
+
+Two corrections were required by that review, both inside task-01 scope and
+neither a new architectural decision:
+
+1. **The global claim gate omitted open runs.** §3.7 required (test (d)/(f)) that
+   an open active run block a worker claim *globally*, and §3.7's classification
+   table already marked open runs "true, via the open-run check", but the
+   executable SQL in §9.4 — and the invariant-table row derived from it — only
+   ranged over terminal runs (`ended_at_us IS NOT NULL`). Since
+   `ux_runs_one_open` is per job, an open `transcribing` run in job A with a live
+   writer did not block a claim for job B, and an open run that died before
+   recording `worker_pid` freed the slot. The claim gate is now stated once, in
+   §3.7 point 2 and §9.4, as `may_still_write` over all jobs **plus** every open
+   `status<>'queued'` runtime run, with the queued claim target excluded by the
+   `status <> 'queued'` term. `may_still_write(job)` itself is unchanged; the
+   per-job retry/deletion checks keep relying on the one-open-run index and
+   deletion's explicit no-open-run clause.
+2. **Task 04's ownership row still claimed it "drives `attach_artifacts`
+   repairs."** §3.4c and §6/§14 give repair to task 07's
+   `ExportService.repair_exports`; task 04 prepares bytes and drives no
+   repository command. The §14 row now says so.
+
+No other substantive blocker was found, and neither correction changes a record
+shape, an interface signature or a product decision. Finishing nits applied in
+the same revision: the handoff and this audit no longer reproduce a second
+"current" formulation of the worker predicate (they cite §3.7/§9.4), and two
+negative declaration tests were added —
+`test_domain_error_code_and_message_cannot_be_omitted` and
+`test_domain_error_details_are_keyword_only`. Both were mutation-checked: giving
+`DomainError.__init__` defaults for `code`/`message` failed the first, and
+dropping the `*,` keyword-only marker from `Conflict.__init__` failed the second
+(1 failed / 14 passed each time, `records.md` restored from a copy, tree clean).
+
 ## Current validation and limitations
 
 - Focused source inspection completed for app persistence/API code, worker IPC,
   compute/model stores, browser editor calls, MCP reads/search, and existing
   tests.
 - No production behavior was changed by task 01.
-- Characterization tests executed on Linux, Python 3.14.7, pytest 9.2.0, FastAPI
-  0.165.2, from the repository virtualenv, for this revision:
-  `.venv/bin/python -m pytest tests/test_sqlite_contracts.py -v` → **8 passed,
-  0 failed, 0 skipped** (0.24s), 3 warnings.
-- Declaration validation, a separate evidence category (it imports no application
-  module, opens no database and writes nothing):
-  `.venv/bin/python -m pytest tests/test_sqlite_record_declarations.py -q` →
-  **13 passed, 0 failed, 0 skipped** (0.04s), 0 warnings.
-- Full existing suite, same interpreter and environment:
-  `.venv/bin/python -m pytest tests/ -q` → **274 passed, 0 failed, 0 skipped,
-  0 errors** (4.06s), 4 warnings.
+- **Final validation run for this head** — one captured run, Linux, Python 3.14.7,
+  pytest 9.2.0, FastAPI 0.165.2, repository virtualenv (`.venv/bin/python -m
+  pytest`):
+  - `.venv/bin/python -m pytest tests/test_sqlite_contracts.py -v` → **8 passed,
+    0 failed, 0 skipped** (0.24s), 3 warnings (ROUTE CHARACTERIZATION).
+  - `.venv/bin/python -m pytest tests/test_sqlite_record_declarations.py -q` →
+    **15 passed, 0 failed, 0 skipped** (0.04s), 0 warnings (DECLARATION
+    VALIDATION; imports no application module, opens no database, writes
+    nothing). The +2 over the previous round are the negative construction tests.
+  - `.venv/bin/python -m pytest tests/ -q` → **276 passed, 0 failed, 0 skipped,
+    0 errors** (4.12s), 4 warnings.
+  - `git diff --check` → clean.
+- The counts quoted in *earlier* rounds of this file (8 / 13 / 274 and the
+  11-test declaration stage) are prior runs at earlier heads, not evidence for
+  this one; they are retained only as history of the mutation checks.
 - Warnings are all pre-existing and unrelated to this change: `app.py:411` and
   `fastapi/applications.py` `on_event` deprecations, a `starlette.testclient`
   `httpx2` deprecation, and a `pydantic_settings` incomplete-field-definition
@@ -327,14 +374,15 @@ not fault-injection results.
   client's startup event runs, so no real jobs index is read or rewritten and no
   repository `outputs/` pollution appears after a run.
 - **A fresh base-branch baseline was captured for the previous review round**
-  (base unchanged since: `feature/sqlite` is still `c082af7`, so it is not
-  re-run here and is labelled prior evidence). A detached worktree at `feature/sqlite` = `c082af7b6f0ae5e24e32b5e9b56be857b6826686` was
+  (base unchanged since: `feature/sqlite` is still `c082af7`, re-checked with
+  `git ls-remote` for this head, so it is not re-run here and is labelled prior
+  evidence, not fresh). A detached worktree at `feature/sqlite` = `c082af7b6f0ae5e24e32b5e9b56be857b6826686` was
   created (`git worktree add --detach`) and the same virtualenv interpreter was
   run against it: **252 passed, 1 skipped, 0 failed** (0.75s), 4 warnings. The
   skip is `tests/test_app_compute.py:344` (no worker interpreter in this sandbox),
   which is why the earlier symlinked-venv measurement read 253 passed. The task
-  branch at this revision is 274 passed / 0 failed / 0 skipped; the difference is
-  the +13 declaration-validation tests and the +8 route-characterization tests,
+  branch at this revision is 276 passed / 0 failed / 0 skipped; the difference is
+  the +15 declaration-validation tests and the +8 route-characterization tests,
   and no base test regressed. The worktree
   was removed afterwards; no branch was modified.
 - Drift detection for the declaration test was verified by mutation: moving
