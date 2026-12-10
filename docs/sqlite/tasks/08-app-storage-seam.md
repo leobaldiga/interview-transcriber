@@ -3,7 +3,7 @@ Status: task scaffold only; implementation not started.
 Supersedes: docs/sqlite/tasks/08-app-storage-seam.md as written at c082af7 (pre-contract-rewrite).
 Integration base for this proposal: feature/sqlite @ ef1fb74 (PR #17 merged).
 Task branch: task/sqlite-08-app-storage-seam   PR: #24   (branch and PR numbers retained)
-Depends on: 02, 04     Blocks: 09
+Depends on: 02, 03, 04     Blocks: 09
 
 ## Scope
 

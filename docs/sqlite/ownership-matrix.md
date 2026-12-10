@@ -1,14 +1,14 @@
 # SQLite ownership / dependency / acceptance matrix
 
-Status: **revision 3 — documentation proposal, not approved; no implementation
+Status: **revision 4 — documentation proposal, not approved; no implementation
 authorization.** This file is the single current ownership, dependency and
 acceptance matrix for tasks 02–12 of the SQLite migration.
 
 Original behavioral baseline: `feature/sqlite` @
 `ef1fb741eb924626a531cf860c9470836b6577ed` (PR #17 merged). Behavior authority
 remains `docs/sqlite/contracts.md` and `docs/sqlite/records.md` as merged at that
-commit. Revision 3 reallocates ownership and delivery boundaries only. It does not
-change signatures, record shapes, schema semantics, error codes, predicates,
+commit. Revisions 3 and 4 reallocate ownership and delivery boundaries only. They
+do not change signatures, record shapes, schema semantics, error codes, predicates,
 column sets, or product policy.
 
 ## 1. Precedence of ownership authorities
@@ -129,16 +129,16 @@ entity or business mutation command (§6, §7).
 
 | Task | Branch | PR | Owns | Explicitly does not own | Depends on | Blocks | Acceptance evidence |
 |---|---|---|---|---|---|---|---|
-| 02 db-foundation | `task/sqlite-02-db-foundation` | #18 | `storage/database.py` (connection management, thread/async-safe connection ownership, `BEGIN IMMEDIATE` unit-of-work primitive, bounded busy handling, journal/WAL policy); `storage/schema.py` (versioned creation and migrations, agreed indexes and constraints, `foreign_keys` ON); `storage/records.py` and `storage/errors.py` **declarations** (§4); deterministic `initialize()`; constraint, migration and declaration-materialization tests | every entity/business mutation command; entity repositories; application endpoints; artifact files; process handling; importer | task 01 (merged) | 03, 04, 06, 08 | Versioned migrations and upgrades tested for rollback and repeat invocation; unsupported versions fail without destructive change; FK enforcement per connection; transaction-primitive rollback and bounded busy handling under lock contention; `initialize()` deterministic with import side-effect free; every record/exception declared in `records.md` §1–§6 materializes importable with unchanged shapes. Tests may claim schema, constraint, migration, transaction-primitive and declaration behavior only |
-| 03 artifact-storage | `task/sqlite-03-artifact-storage` | #19 | `storage/paths.py`, `storage/files.py`; `ArtifactService.prepare` (filesystem only, commits nothing); staging → `O_EXCL` → `fsync` → no-clobber publication; hashing; report-only orphan inventory; physical file cleanup of already-committed deletions (§4.2 ordering) | any database write or pointer; deletion authority; `attach_artifacts` | 02 | 07, 09, 10 | Path allocation, no-clobber behaviour, staging/fsync durability, hashing, report-only orphan inventory and cleanup-after-commit ordering; uses `PreparedArtifact` imported from 02. No claim of repository-command behaviour |
+| 02 db-foundation | `task/sqlite-02-db-foundation` | #18 | `storage/database.py` (connection management, thread/async-safe connection ownership, `BEGIN IMMEDIATE` unit-of-work primitive, bounded busy handling, journal/WAL policy); `storage/schema.py` (versioned creation and migrations, agreed indexes and constraints, `foreign_keys` ON); `storage/records.py` and `storage/errors.py` **declarations** (§4); deterministic `initialize()`; constraint, migration and declaration-materialization tests | every entity/business mutation command; entity repositories; application endpoints; artifact files; process handling; importer | task 01 (merged) | 03, 04, 05, 06, 07, 08 | Versioned migrations and upgrades tested for rollback and repeat invocation; unsupported versions fail without destructive change; FK enforcement per connection; transaction-primitive rollback and bounded busy handling under lock contention; `initialize()` deterministic with import side-effect free; every record/exception declared in `records.md` §1–§6 materializes importable with unchanged shapes. Tests may claim schema, constraint, migration, transaction-primitive and declaration behavior only |
+| 03 artifact-storage | `task/sqlite-03-artifact-storage` | #19 | `storage/paths.py`, `storage/files.py`; `ArtifactService.prepare` (filesystem only, commits nothing); staging → `O_EXCL` → `fsync` → no-clobber publication; hashing; report-only orphan inventory; physical file cleanup of already-committed deletions (§4.2 ordering) | any database write or pointer; deletion authority; `attach_artifacts` | 02 | 06, 08, 09, 10 | Path allocation, no-clobber behaviour, staging/fsync durability, hashing, report-only orphan inventory and cleanup-after-commit ordering; uses `PreparedArtifact` imported from 02. No claim of repository-command behaviour |
 | 04 job-repositories | `task/sqlite-04-job-repositories` | #20 | `storage/repository.py` and **every committing command** with its complete transactional validation (§6, §7); database-level gates `create_run`/`claim_worker`/`authorize_deletion`; group and dictionary committing paths; recovery's per-run transaction helper (§8); private in-transaction insertion primitives | shared declarations (02); artifact bytes and publication (03); transcript content policy and speaker rename/merge semantics (05); route/API/MCP integration (10); process adapter (09); recovery *timing* policy (11); importer (07) | 02 | 05, 07, 08, 09, 11 | Every committing command atomic; gates evaluate §3.7 / §9.4 by reference; all §3.4 preconditions and conflicts enforced in-transaction; rollback, retry and conflict cases tested against synthetic temporary databases |
 | 05 transcript-repositories | `task/sqlite-05-transcript-repositories` | #21 | transcript **content and policy**: which rows a revision/merge/rename produces; text and edit draft preparation from caller input; speaker rename/merge semantics; dictionary **precedence** resolution per §11; richer/standalone revision construction for 10; non-committing row builders | any committing command; every transaction; §3.4 precondition and conflict validation (04's); dictionary persistence (04's); shared declarations (02) | 02, 04 | 10 | Row construction, rename/merge semantics and dictionary precedence proven through 04's declared commands; no test opens or commits a transaction through a 05 helper |
-| 06 legacy-scanner | `task/sqlite-06-legacy-scanner` | #22 | read-only legacy reader/normalization/report module; `inspect_legacy` dry-run scan (read-only); `LegacyJobRecord`/`LegacyRunRecord`/`LegacyTranscriptCandidate`/`LegacyDictionaryRecord`/`LegacyArtifactRecord`/`LegacyIssue` **used only, imported from 02**; synthetic fixtures | any write; any checkpoint; import application | 02 | 07 | Scan and report output over synthetic legacy trees; read-only proven; malformed and conflicting inputs reported, never merged |
+| 06 legacy-scanner | `task/sqlite-06-legacy-scanner` | #22 | read-only legacy reader/normalization/report module; `inspect_legacy` dry-run scan (read-only); `LegacyJobRecord`/`LegacyRunRecord`/`LegacyTranscriptCandidate`/`LegacyDictionaryRecord`/`LegacyArtifactRecord`/`LegacyIssue` **used only, imported from 02**; synthetic fixtures | any write; any checkpoint; import application | 02, 03 | 07 | Scan and report output over synthetic legacy trees; read-only proven; malformed and conflicting inputs reported, never merged |
 | 07 importer | `task/sqlite-07-importer` | #23 | `storage/legacy_import.py`; normalized records and import report; `import_legacy` apply orchestration with per-record checkpoints and `provenance='legacy_import'` run rows, written through 04's commands | exports, rendering, preparation or repair (10); any direct transaction; any schema change; worker adapter | 02, 04, 06 | 12 | Idempotence on `(root_id, source_path, source_sha256)`; checkpoint resumability; apply writes only through 04's committing commands; conflicts reported not merged. **Not an exports task.** |
-| 08 app-storage-seam | `task/sqlite-08-app-storage-seam` | #24 | legacy-side adapter seam; `CatalogService` presentation/orchestration surface (`create_group`, `delete_group`, `upsert_dictionary`, `resolve_dictionary`) calling 04's committing commands; no direct SQL | group/dictionary transaction implementation (04); dictionary precedence policy (05); route/API rewiring (10) | 02, 04 | 09 | Seam calls only declared service/repository surfaces; one unit-of-work call per user action; no nested commit |
-| 09 job-integration | `task/sqlite-09-job-integration` | #25 | `JobService` job/run orchestration (`accept_job`, `request_cancel`, `retry_job`, `delete_job`, `run_cleanup`); runtime worker adapter: spawn, PID recording, `waitpid` reap, `kill(pid,0)`/process-table probe; pipeline staging and artifact hand-off through 03 → 04 | committing transactions (04); recovery timing policy (11); export rendering, preparation or repair (10) | 03, 04, 08 | 10, 11 | Atomic acceptance of job and initial run through one unit-of-work; spawn/reap/probe order asserted; adapter tests may exercise real OS processes and may claim OS process-lifecycle validation. Orchestration tests may use supplied prepared artifacts; they do **not** establish completed end-to-end export behaviour |
+| 08 app-storage-seam | `task/sqlite-08-app-storage-seam` | #24 | legacy-side adapter seam; `CatalogService` presentation/orchestration surface (`create_group`, `delete_group`, `upsert_dictionary`, `resolve_dictionary`) calling 04's committing commands; no direct SQL | group/dictionary transaction implementation (04); dictionary precedence policy (05); route/API rewiring (10) | 02, 03, 04 | 09 | Seam calls only declared service/repository surfaces; one unit-of-work call per user action; no nested commit |
+| 09 job-integration | `task/sqlite-09-job-integration` | #25 | `JobService` job/run orchestration (`accept_job`, `request_cancel`, `retry_job`, `delete_job`, `run_cleanup`); runtime worker adapter: spawn, PID recording, `waitpid` reap, `kill(pid,0)`/process-table probe; pipeline staging and artifact hand-off through 03 → 04 | committing transactions (04); recovery timing policy (11); export rendering, preparation or repair (10) | 03, 04, 08 | 10, 11 | Atomic acceptance of job and initial run as one unit-of-work — a target, currently blocked on §6.6 open decision A and therefore not a satisfied requirement; spawn/reap/probe order asserted; adapter tests may exercise real OS processes and may claim OS process-lifecycle validation. Orchestration tests may use supplied prepared artifacts; they do **not** establish completed end-to-end export behaviour |
 | 10 transcript-integration | `task/sqlite-10-transcript-integration` | #26 | routes and API adaptation to the repository/service commands; historical revision selection; MCP/API parity including text-only vs timed behaviour (§10.1); `ExportService.render`, `prepare_exports` (write-free) and `repair_exports`, with exactly one `attach_artifacts` call per action | committing transactions (04); transcript row policy (05); physical file publication (03) | 03, 05, 09 | 12 | Route/API behaviour preserved against characterization fixtures; exactly one commit per user action; export preparation writes bytes and no rows or pointers, asserted separately from 04's commit |
-| 11 queue-recovery | `task/sqlite-11-queue-recovery` | #27 | durable queue; startup recovery **policy** — which runs to close, when, and with what outcome; one-process guard policy; operational recovery drills | the per-run recovery transaction (04's internal helper, §8); OS probing (09); committing any transaction | 04, 09 | 12 | Policy branches tested against controllable fakes for probe and time; asserts the decision, and that the database write is delegated to 04's declared helper. No OS-lifecycle claim and no direct commit |
+| 11 queue-recovery | `task/sqlite-11-queue-recovery` | #27 | durable queue; startup recovery **policy** — which runs to close, when, and with what outcome; one-process guard policy; operational recovery drills | the per-run recovery transaction (04's internal helper, §8); OS probing (09); committing any transaction | 04, 09 | 12 | Policy branches tested against controllable fakes for probe and time; asserts the decision, and that the database write is delegated to 04's internal per-run operation (§8; the callable boundary is an open design decision). No OS-lifecycle claim and no direct commit |
 | 12 cutover-operations | `task/sqlite-12-cutover-operations` | #28 | backup/restore; integrity/FK checks; report-only reconciliation; retention **execution** of an approved Q9 policy; lock/read-only/full-disk drills; rollback runbook; dry-run then operator-approved cutover | creating deletion authority from supersession; deciding Q1/Q6/Q7/Q9/Q11; autonomous cutover | 02–11 | — (terminal) | Drills, restore validation, integrity reports, rollback runbook, operator-approved cutover record |
 
 Task 12 is terminal and lists no `Blocks:` successors; its inbound edges are
@@ -197,14 +197,22 @@ and open no transaction of their own.
 report. These commit nothing and are not transaction entry points.
 `resolve_artifact` is a query despite living on `Repository`.
 
-### 6.4 Internal helpers (never public commands)
+### 6.4 Internal helpers and the one internal transaction operation (never public commands)
 
-Private and non-committing, called only inside an owning command's transaction:
-04's `_insert_revision_row`, `_insert_segment_rows`, `_insert_speaker_rows`,
-`_insert_group_row`, `_insert_dictionary_rows`, and `_close_interrupted_run` (§8).
-They take already-validated input, execute inside the caller's `BEGIN IMMEDIATE`,
-never open or commit, and are **not stable cross-task interfaces**. 05's row
-builders are likewise non-committing and reachable only through 04's commands.
+**Non-committing insertion helpers.** These execute inside the caller's
+`BEGIN IMMEDIATE`, never open or commit, take already-validated input, and are
+**not stable cross-task interfaces**: 04's `_insert_revision_row`,
+`_insert_segment_rows`, `_insert_speaker_rows`, `_insert_group_row`,
+`_insert_dictionary_rows`. 05's row builders are likewise non-committing and
+reachable only through 04's commands.
+
+**The one internal operation that owns a transaction.** `_close_interrupted_run`
+(§8) is *not* in the list above and is *not* non-committing: it is 04's internal
+operation that opens and commits its **own** `BEGIN IMMEDIATE` for exactly one
+open run, appending `run_recovered`. It is still not a public command and not a
+stable cross-task interface, and it is invoked once per run, never nested inside
+another transaction. Revision 2 listed it among the never-committing helpers;
+that was wrong and is corrected here.
 
 ### 6.5 Transaction-ownership summary
 
@@ -213,6 +221,43 @@ owner, 04, except the foundation migration writes in §6.1, which are 02's. No
 command has committing implementations in two different tasks, and no task other
 than 02 and 04 opens a transaction. 03, 05, 06, 07, 08, 09, 10 and 11 orchestrate,
 prepare, or decide; they do not commit.
+
+### 6.6 Composition gaps: operations the declared commands cannot express
+
+Two inventory entries are **not** settled by any declared command. They are
+recorded here as open design decisions rather than as owned write paths, because
+closing them would require an interface or composition choice that is not mine to
+make. Revision 3's review record claimed the inventory was complete; that claim
+was too strong and is withdrawn.
+
+**Open decision A — atomic job acceptance (§9.2).** `contracts.md` §9.2 requires
+acceptance of a job **and** its initial run as one atomic unit (job row, run row,
+event, `current_run_id` pointer). But `accept_job` is declared on `JobService`
+(09/11's class) while `create_job` and `create_run` are separate `Repository`
+commands, each **its own** `BEGIN IMMEDIATE` (§6.2). Calling both from
+`accept_job` therefore yields two transactions, which contradicts §9.2; nesting
+them is prohibited (§5.2). Bounded options, for approval: **(i)** 04 exposes one
+committing `accept_job`-shaped command that performs the whole acceptance in a
+single transaction, with 09's `JobService` delegating to it — recommended, because
+it satisfies §9.2 without nesting; **(ii)** §9.2 is relaxed to accept
+job-then-run as two committed steps with a documented crash window — a behavioral
+change requiring explicit approval, which this proposal does not make. Until one
+is approved, no brief may assert that atomic acceptance is achieved, and 09's
+acceptance claim is qualified accordingly.
+
+**Open decision B — import checkpoint atomicity (§12 / `import_checkpoints`).**
+`contracts.md` §12 and `records.md` require the importer to "checkpoint after each
+record" with the checkpoint committing atomically with the corresponding imported
+data, and the `import_checkpoints` table is declared. No declared `Repository`
+command writes a checkpoint, and §6.2 has no import row, so the checkpoint write
+has **no owning transaction** in the current inventory. Bounded options, for
+approval: **(i)** 04 adds one narrow committing command that writes one imported
+record plus its checkpoint in a single transaction, which 07 calls per record —
+recommended; **(ii)** checkpoints are declared non-atomic bookkeeping written
+after each record's commit, with the durability caveat documented — a behavioral
+weakening that needs approval. Task 07's own brief already asserts atomic
+checkpoints; that assertion is a target, not a currently satisfiable requirement,
+and depends on this decision.
 
 ## 7. Task 04 validation boundary
 
@@ -226,8 +271,9 @@ against; no new type, callback, or verdict parameter is introduced.
   by the caller** — `EditRevision` and `SelectRevision` already carry them — not
   verdicts computed before the transaction.
 - Conflict behaviour: `Conflict{code:'stale_revision', current}` for a stale
-  pointer expectation and `Conflict{code:'version_mismatch', current}` for a stale
-  `row_version`, as declared.
+  pointer expectation and `Conflict{code:'stale_job', current}` for a stale
+  `row_version`, as declared in `records.md`. (`version_mismatch` appeared in
+  revision 3 of this matrix and does not exist in the declarations; corrected.)
 - Ownership checks (artifact, row, job and group ownership;
   `artifact_target_mismatch`).
 - Terminal-run requirements for success finalization (§3.5).
@@ -269,8 +315,27 @@ those names, they were misdescriptions and are withdrawn, not added.
     commit per run and the appended `run_recovered` event. 11's later tests assert
     the decision that selects which runs to pass in.
   - External process actions (terminate, `waitpid`, probe) happen **outside** the
-    database transaction, before it: 09 performs them, 11 sequences them, and only
-    a proven-dead result reaches the committing helper.
+    database transaction, before it: 09 performs them, 11 sequences them.
+    **All three §9.3 outcomes reach the committing operation** — a never-launched
+    run, a proven-stopped run, and an unresolved-liveness run that is closed as
+    `interrupted` with `worker_stopped_at_us` left NULL. Revision 3 said only a
+    proven-dead result reached it; that contradicted §9.3/§9.5 and is corrected.
+  - **Open design decision — the callable boundary between 11 and 04.**
+    `recover_startup()` is declared on `JobService`, whose note in `contracts.md`
+    §6 assigns it to 09's adapter plus 11's recovery policy; it is **not** a
+    `Repository` command and **not** 04's declared command. 04 supplies the per-run
+    transaction. The merged contracts do **not** specify the callable surface
+    between 11's orchestration and 04's per-run transaction, and this proposal does
+    not invent one: declaring a new `Repository` command would be a public-interface
+    change, and having 11 call a private helper would make that helper a stable
+    cross-task interface, which §6.4 forbids. Bounded options, for approval:
+    **(a)** 04 declares one narrow public `Repository` command for per-run
+    interruption closure — an interface addition, not a behavior change;
+    **(b)** 11's `JobService.recover_startup()` calls 04's internal operation
+    directly, accepting a deliberate, documented intra-application dependency on a
+    non-public name. Option (a) is recommended because it keeps the boundary
+    checkable. Neither is approved here, which is why revision 3's flat claim
+    "11 does not call it directly" is withdrawn: no settled answer exists to state.
 - **Operator confirmation.** The §9.5 clearing path is the **already-declared
   keyword parameter** `confirmation: OperatorConfirmation | None = None` on
   `Repository.mark_worker_stopped` (`contracts.md` §6). 11 decides *when* to call
@@ -317,18 +382,29 @@ withdrawn, so neither task waits on a dependent.
 ## 11. Dependency graph
 
 ```
-02 -> 03, 04, 06, 08
-03 -> 09, 10
+02 -> 03, 04, 05, 06, 07, 08
+03 -> 06, 08, 09, 10
 04 -> 05, 07, 08, 09, 11
+05 -> 10
 06 -> 07
+08 -> 09
 09 -> 10, 11
 02..11 -> 12
 ```
 
-Every edge, dependency → dependent: 02→03, 02→04, 02→06, 02→08, 03→07, 03→09,
-03→10, 04→05, 04→07, 04→08, 04→09, 04→11, 06→07, 09→10, 09→11, and each of
-02…11→12. Valid ordering: **02, 03, 04, 06, 08, 05, 07, 09, 10, 11, 12** — every
-edge points forward, so the graph is acyclic.
+Every edge, dependency → dependent: 02→03, 02→04, 02→05, 02→06, 02→07, 02→08,
+03→06, 03→08, 03→09, 03→10, 04→05, 04→07, 04→08, 04→09, 04→11, 05→10, 06→07,
+08→09, 09→10, 09→11, and each of 02…11→12. Valid ordering: **02, 03, 04, 05, 06,
+08, 07, 09, 10, 11, 12** — every edge points forward, so the graph is acyclic.
+
+Convention, stated once: an edge **X → Y** means Y's *acceptance tests cannot
+pass* without X's delivered artifacts. It is a real deliverable prerequisite, not
+a number ordering. Revision 3's diagram omitted 03→07 (which no brief supported)
+while its prose asserted it, and both omitted 05→10 and 08→09, which the briefs
+declare. The set above is the single agreed set; the diagram, this paragraph, §12
+and every brief header must match it. Corrections: 03→07 removed; 03→06, 03→08,
+02→05 and 02→07 added (each brief already *uses* task 02's declarations or task
+03's path/publication primitives); 05→10 and 08→09 added to the prose and diagram.
 
 Acyclicity is necessary but not sufficient. The real prerequisite check — "what
 types, modules, helpers and behaviour must already exist for this task's
@@ -342,17 +418,22 @@ acceptance tests to pass?" — is in §12.
 | 03 | 02's schema and the `PreparedArtifact` declaration, imported. |
 | 04 | 02's schema plus every record and exception it returns or raises, imported. Nothing from 03 or 05. |
 | 05 | 04's declared committing commands and 02's declarations. |
-| 06 | 02's legacy record declarations. |
-| 07 | 04's committing commands, 06's scan output, 02's declarations. |
-| 08 | 04's group and dictionary committing commands. |
+| 06 | 02's legacy record declarations, and 03's path/root utilities (its scan resolves roots through task 03). |
+| 07 | 04's committing commands, 06's scan output, 02's declarations; an atomic checkpoint path is blocked on §6.6 open decision B. |
+| 08 | 04's group and dictionary committing commands, 02's declarations, and 03's publication/file primitives (its no-clobber acceptance test uses them). |
 | 09 | 04's job/run commands, 03's `prepare`, 08's seam. |
 | 10 | 04's commands, 05's policy, 09's routes and pipeline, 03's publication. |
-| 11 | 04's declared `JobService`/`Repository` commands, including the per-run recovery transaction that lives inside `recover_startup()` (04's internal helper; 11 does not call it directly), and 09's probe interface. |
+| 11 | 04's declared committing commands, 09's probe interface, and 04's per-run recovery operation behind the callable boundary recorded as open in §8 (this is not a declared interface and 11's orchestration surface is `JobService.recover_startup()`). |
 | 12 | 02–11 complete. |
 
 No task's acceptance requires a deliverable owned by a task it does not depend on.
 In particular 04 requires nothing from 03, 05 or 09; 05 requires nothing from 06,
 07, 08, 09 or 10; and 11 requires nothing from 05, 06, 07, 08, 10 or 12.
+
+This table, the §5 `Depends on`/`Blocks` cells, the diagram and edge list in §11,
+and every brief header are the same edge set; a disagreement in any one of them is
+a defect in that document, not a second convention. The set is verified by the
+mechanical check recorded in `docs/sqlite/reviews/ownership-reconciliation.md`.
 
 ## 13. Preserved boundaries
 
@@ -407,6 +488,14 @@ Every decision in `contracts.md` §15 is retained with its actual gate.
 Revision 2 wrongly made Q9 a task-12 cutover gate (it is a retention-execution
 gate) and omitted Q8. Both are corrected here. **Explicit operator approval remains
 required for cutover, independently of these questions.**
+
+Two open **design** decisions are recorded in §6.6 and are not product decisions:
+**A — atomic job acceptance composition** (`accept_job` on `JobService` versus two
+single-transaction `Repository` commands) and **B — import checkpoint atomicity**
+(no declared command writes `import_checkpoints`). They gate, respectively, task
+09's atomic-acceptance acceptance claim and task 07's atomic-checkpoint claim. Both
+are stated as targets, not as satisfied requirements, until one bounded option is
+approved.
 
 ## 15. Evidence categories
 

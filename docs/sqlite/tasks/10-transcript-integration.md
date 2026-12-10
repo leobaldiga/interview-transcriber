@@ -16,9 +16,9 @@ Depends on: 03, 05, 09     Blocks: 12
 
 ## Ownership and exclusions
 
-Export rendering, preparation and repair are assigned HERE, individually, and only here — the old contracts.md §14 row "07 — exports" is superseded by docs/sqlite/ownership-matrix.md. Task 10 owns no transaction-spanning command: `select_revision`, `commit_edit_revision` and `attach_artifacts` are provided by task 04; row construction and preconditions by task 05; file/publication primitives by task 03; route rewiring of job/pipeline surfaces by task 09.
+Export rendering, preparation and repair are assigned HERE, individually, and only here — the old contracts.md §14 row "07 — exports" is superseded by docs/sqlite/ownership-matrix.md. Task 10 owns no transaction-spanning command: `select_revision`, `commit_edit_revision` and `attach_artifacts` are provided by task 04; row construction by task 05, with validation and preconditions evaluated inside task 04's command; file/publication primitives by task 03; route rewiring of job/pipeline surfaces by task 09.
 
-Also excluded: transcript row construction or precondition semantics (task 05), the OS process lifecycle adapter (task 09), importer/cutover (tasks 07/12), FTS/vector indexing, schema redesign, and any API change to the words payload (adding a `revision_id`/`authority` marker is an additive API change requiring its own approval, §10.1).
+Also excluded: transcript row construction (task 05) and precondition/validation semantics (task 04), the OS process lifecycle adapter (task 09), importer/cutover (tasks 07/12), FTS/vector indexing, schema redesign, and any API change to the words payload (adding a `revision_id`/`authority` marker is an additive API change requiring its own approval, §10.1).
 
 ## Boundaries inherited from the contracts
 

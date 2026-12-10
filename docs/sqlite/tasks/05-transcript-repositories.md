@@ -3,7 +3,7 @@ Status: task scaffold only; implementation not started.
 Supersedes: docs/sqlite/tasks/05-transcript-repositories.md as written at c082af7 (pre-contract-rewrite).
 Integration base for this proposal: feature/sqlite @ ef1fb74 (PR #17 merged).
 Task branch: task/sqlite-05-transcript-repositories   PR: #21   (branch and PR numbers retained)
-Depends on: 02 (schema and the shared record/error declarations), 04 (the storage/repository.py transaction, its committing commands, and its private in-transaction insertion primitives)     Blocks: 10 — the dependency runs one way: neither 02 nor 04 depends on this task. Task 05 consumes 04's declared commands and takes validated content in as arguments; 04 imports nothing from 05.
+Depends on: 02 (schema and the shared record/error declarations), 04 (the storage/repository.py transaction and its committing commands)     Blocks: 10 — the dependency runs one way: neither 02 nor 04 depends on this task. Task 05 consumes 04's declared commands and takes validated content in as arguments; 04 imports nothing from 05.
 
 ## Scope
 
@@ -13,7 +13,7 @@ This task owns the LATER domain behavior that is NOT required for task 04's comm
 - Dictionary PRECEDENCE and content policy (global/group correction dictionaries; contracts.md §11): which entry wins, how `ordinal` orders results, and how group-over-global resolution is decided. Persistence of dictionary rows is task 04's committing path; this task supplies resolved entries and never writes them.
 - Text/edit draft and speaker-rename draft preparation from caller input: building the `EditRevision`/`SelectRevision` content and row drafts that task 04's commands validate and commit.
 - Richer/standalone revision construction consumed by task 10's integration.
-- Reuse of task 04's private primitives (`_insert_revision_row`, `_insert_segment_rows`, `_insert_speaker_rows`) only where a 04 command exposes a draft hook. Those remain task 04's private in-transaction helpers; this task never redeclares them and never wraps them in a transaction of its own.
+- Draft preparation only: this task builds `EditRevision` / `SelectRevision` content and row drafts and passes them unchanged into task 04's declared commands, which validate and commit them. It never calls task 04's private insertion helpers, and no "draft hook" or other new interface is added — those helpers remain task 04's private in-transaction implementation detail.
 
 ## Ownership and exclusions
 
@@ -47,10 +47,10 @@ Recorded so the change stays reviewable rather than silently removed:
 - No task 05 helper opens a transaction or commits: asserted by a no-write check observing zero commits through every helper, and by the drafts passing unchanged into task 04's command.
 - Speaker rename/merge semantics match the audited behavior and are tested THROUGH task 04's committing command — including the declared stale-revision conflict cases — not by committing directly; they do not alter unrelated revisions.
 - Dictionary precedence policy is tested for scope isolation (global rows unique globally; group rows scoped by `group_id`; group-over-global precedence; stable `ordinal` order), matching §11 and legacy behavior, with the rows persisted by task 04's command.
-- Reuse of task 04's private primitives leaves the single-commit guarantee intact: every test that writes rows through them asserts exactly one commit — task 04's — and none through a task 05 helper.
+- No task 05 helper opens a transaction, commits, or calls a task 04 private primitive: asserted by observing zero commits through every helper and by drafts passing unchanged into task 04's declared command, which performs the only commit.
 - Original machine revisions remain readable after edits; provenance is preserved honestly (no invented pristine original when legacy data only contains an edited result).
 - Row construction round-trips without lossy conversion: text, Thai/Unicode, timing precision, and structured word-timing/confidence payloads.
-- Synthetic temporary-database tests cover revision construction, speakers, dictionaries, ordering and draft preparation; application behavior remains unchanged until integration activates these helpers. Tests here may use real OS processes only through task 09's adapter, and must not claim OS process-lifecycle validation as their own evidence.
+- Synthetic temporary-database tests cover revision construction, speakers, dictionaries, ordering and draft preparation; application behavior remains unchanged until integration activates these helpers. Task 05 does not depend on task 09, so no task 09 adapter coverage is an acceptance prerequisite; optional later integration coverage is not a prerequisite here, and no task 05 test may claim OS process-lifecycle validation.
 
 ## Open decisions affecting this task
 

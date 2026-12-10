@@ -7,24 +7,27 @@ no rewritten route exists at this head. Where a rule below would change
 user-visible product policy, it is marked **OPEN DECISION** instead of being
 silently chosen.
 
-> **Ownership labels in this document are historical (§14 numbering).** Every
-> task-number reference in this file — prose, tables, owner columns, code
-> comments such as `# task 02`, and the §14 plan itself — uses the
-> pre-reconciliation numbering of §14, retained so the merged review record stays
-> intact. Canonical owner and dependency assignments, including the corrected
-> task 02 declaration scope, task 04's own private insertion primitives, the
-> task 04 → task 05 edge, and the allocation of dictionary persistence to task
-> 04, live in `docs/sqlite/ownership-matrix.md`, which is the current ownership
-> authority. Behavior, record shapes, signatures, schema semantics, error codes,
+> **Ownership labels in this document are mix-sourced; read this note once.**
+> Most task-number references in this file — prose, the §14 plan itself, and the
+> historical Downstream list — use the pre-reconciliation §14 numbering retained
+> so the merged review record stays intact. Two places were **already reconciled to
+> canonical task identities and are not §14 labels**: the `# owner NN` /
+> `# was §14 "NN"` comments on the `class` blocks in §6, and the Owner cells of the
+> §9.4 entry-point table. In both, the canonical task number is primary and any
+> `(§14 "NN")` suffix is a preserved historical quote. Everywhere else, a bare
+> `task NN` means §14 row NN.
+>
+> Canonical owner and dependency assignments — including the corrected task 02
+> declaration scope, task 04's own private insertion primitives, the task 04 →
+> task 05 edge, and the allocation of dictionary persistence to task 04 — live in
+> `docs/sqlite/ownership-matrix.md`, which is the current ownership authority, and
+> its §3 is the only §14→canonical translation. Do not re-apply §14 numbers to
+> canonical task identities: they share digits but denote different work — §14
+> `03` is the importer while canonical task 03 is artifact storage. Where a
+> canonical owner is needed in a current instruction, cite the matrix rather than
+> a §14 label. Behavior, record shapes, signatures, schema semantics, error codes,
 > predicates and product policy in this file are unaffected and remain
 > authoritative.
->
-> Read the numbers exactly once: a `task NN` label here means §14 row NN, and
-> matrix §3 ("§14 rows and where their work actually lives") is the only
-> translation. Do not re-apply §14 numbers to the canonical task identities,
-> which share the same digits but denote different work — §14 `03` is the
-> importer while canonical task 03 is artifact storage. Where a canonical owner
-> is needed in a current instruction, cite the matrix rather than a §14 label.
 
 First review (findings 1–5) delivered durable deletion tombstones, immutable
 artifact destinations, composite ownership constraints, typed records, and route
@@ -1280,9 +1283,14 @@ attempt's unresolved worker-safety block.
 **Reconciliation of the four entry points.** All four read the same predicate and
 none of them writes another run's proof:
 
-> Ownership labels in this table are §14's pre-reconciliation numbering
-> (historical). Canonical owners: `docs/sqlite/ownership-matrix.md`. The
-> `(§14 "NN")` suffix on each row preserves the original label for review.
+> Owner cells in this table are **canonical task identities** (as reconciled by
+> `docs/sqlite/ownership-matrix.md`), not §14 labels. Each `(§14 "NN")` suffix is a
+> preserved quote of this section's original pre-reconciliation label and must not
+> be re-read as the owner. This table's `Writes` column is baseline behavioral text
+> and is preserved as written; see `docs/sqlite/ownership-matrix.md` §8 for the
+> field mapping the declarations actually support (the `runs` table has no
+> `confirmed_by` / `confirmed_at_us` columns — that wording needs separate
+> approval to reword).
 
 | Entry point | Owner | Reads | Writes |
 |---|---|---|---|

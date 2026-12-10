@@ -3,7 +3,7 @@ Status: task scaffold only; implementation not started.
 Supersedes: docs/sqlite/tasks/03-artifact-storage.md as written at c082af7 (pre-contract-rewrite).
 Integration base for this proposal: feature/sqlite @ ef1fb74 (PR #17 merged).
 Task branch: task/sqlite-03-artifact-storage   PR: #19   (branch and PR numbers retained)
-Depends on: 02     Blocks: 09, 10
+Depends on: 02     Blocks: 06, 08, 09, 10
 
 ## Scope
 

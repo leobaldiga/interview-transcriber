@@ -248,11 +248,13 @@ contract, record shape, signature, schema semantic or product policy was
 modified by this reconciliation; the ownership labels here reflect the merged
 contracts as of feature/sqlite @ ef1fb74.
 
-Scope of that reconciliation, stated precisely: the "Downstream" list above was
-NOT rewritten. It retains §14's pre-reconciliation numbering under an explicit
-historical banner, because those entries record what was unblocked at merge time
-and rewriting them would destroy that evidence. Current owner and dependency
+Scope of that reconciliation, stated precisely: the historical §14-numbered list in
+**Downstream** above was NOT rewritten. It retains §14's pre-reconciliation
+numbering under an explicit historical banner, because those entries record what
+was unblocked at merge time and rewriting them would destroy that evidence. The
+separate **Canonical task list** immediately below it is the current set of
+assignments. A statement that "this list" carries current ownership is ambiguous
+unless it names which of the two it means; current owner and dependency
 assignments — including the corrected task 02 foundation-only scope, task 04's
 own private insertion primitives, and the task 04 → task 05 edge — live in
-`docs/sqlite/ownership-matrix.md` and the reconciled task briefs. A revision
-that claims this list itself carries current ownership is incorrect.
+`docs/sqlite/ownership-matrix.md` and the reconciled task briefs.

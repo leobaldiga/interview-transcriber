@@ -22,6 +22,7 @@ Excludes: recovery policy and startup reconciliation (task 11); the DB gate itse
 ## Boundaries inherited from the contracts
 
 - §3.5: success finalization is task 04's one atomic transaction; the pipeline integration calls it and never reimplements it.
+- §9.2 atomic acceptance: `accept_job` is declared on `JobService` while `create_job` and `create_run` are separate single-transaction `Repository` commands, so composing them would yield two commits. The composing surface is `docs/sqlite/ownership-matrix.md` §6.6 open decision A and is not resolved by this task; do not assert atomic acceptance until it is approved.
 - §3.7 and §9.4: the "may still write" predicate and the worker-stop confirmation gate. Referenced by section only; canonical form lives in contracts.md §3.7. No competing formula, no simplification to `current_run_id` or latest-run, and the open-run and non-queued terms are never dropped.
 - §9.1: allowed transition matrix; anything not listed is rejected; job status and its latest run status move in the same transaction, and every terminal transition that asserts the writer is gone sets `worker_stopped_at_us` per §9.1/§9.4.
 - §5.2: two layers, one owner per layer — the process adapter commits nothing; the repository is the only commit.
