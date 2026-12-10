@@ -7,6 +7,28 @@ no rewritten route exists at this head. Where a rule below would change
 user-visible product policy, it is marked **OPEN DECISION** instead of being
 silently chosen.
 
+> **Ownership labels in this document are mix-sourced; read this note once.**
+> Most task-number references in this file — prose, the §14 plan itself, and the
+> historical Downstream list — use the pre-reconciliation §14 numbering retained
+> so the merged review record stays intact. Two places were **already reconciled to
+> canonical task identities and are not §14 labels**: the `# owner NN` /
+> `# was §14 "NN"` comments on the `class` blocks in §6, and the Owner cells of the
+> §9.4 entry-point table. In both, the canonical task number is primary and any
+> `(§14 "NN")` suffix is a preserved historical quote. Everywhere else, a bare
+> `task NN` means §14 row NN.
+>
+> Canonical owner and dependency assignments — including the corrected task 02
+> declaration scope, task 04's own private insertion primitives, the task 04 →
+> task 05 edge, and the allocation of dictionary persistence to task 04 — live in
+> `docs/sqlite/ownership-matrix.md`, which is the current ownership authority, and
+> its §3 is the only §14→canonical translation. Do not re-apply §14 numbers to
+> canonical task identities: they share digits but denote different work — §14
+> `03` is the importer while canonical task 03 is artifact storage. Where a
+> canonical owner is needed in a current instruction, cite the matrix rather than
+> a §14 label. Behavior, record shapes, signatures, schema semantics, error codes,
+> predicates and product policy in this file are unaffected and remain
+> authoritative.
+
 First review (findings 1–5) delivered durable deletion tombstones, immutable
 artifact destinations, composite ownership constraints, typed records, and route
 characterization. The second review found five *internal inconsistencies* between
@@ -948,7 +970,10 @@ Typed records, optionality, defaults, and versioning are in
 `docs/sqlite/records.md`; this section fixes the call surface and its owners.
 
 ```python
-class Repository:                                  # task 02 — storage/repository.py
+# Ownership annotations here are CANONICAL current task numbers per
+# docs/sqlite/ownership-matrix.md. A trailing (was §14 "NN") preserves the
+# pre-reconciliation §14 row for history; the bare number is the current task.
+class Repository:                                  # owner 04 — storage/repository.py (was §14 "02")
     # Reads / catalog
     def create_job(self, draft: JobDraft) -> Job: ...
     def get_job(self, public_id: str) -> Job | None: ...
@@ -987,7 +1012,7 @@ class Repository:                                  # task 02 — storage/reposit
     def set_group(self, public_id: str, group_id: str | None,
                   *, expected_version: int) -> Job: ...
 
-class JobService:                                   # task 05 — services/jobs.py
+class JobService:                                   # owners 09 (worker adapter) + 11 (recovery policy) — services/jobs.py (was §14 "05")
     def accept_job(self, draft: JobDraft, run: RunDraft) -> Job: ...     # §9.2
     def request_cancel(self, public_id: str, *, expected_version: int) -> Job: ...
     def retry_job(self, public_id: str, run: RunDraft, *,
@@ -996,7 +1021,7 @@ class JobService:                                   # task 05 — services/jobs.
     def delete_job(self, public_id: str, *, expected_version: int) -> DeletionTicket: ...
     def run_cleanup(self, limit: int = 100) -> CleanupReport: ...
 
-class ArtifactService:                              # task 04 — storage/files.py (P1/P2 only)
+class ArtifactService:                              # owner 03 — storage/files.py (P1/P2 only) (was §14 "04")
     def prepare(self, public_id: str, run_id: str, revision_id: str | None,
                 kind: ArtifactKind, data: bytes) -> PreparedArtifact: ...
         # allocates artifact id first, stages O_EXCL, fsync, no-clobber rename;
@@ -1005,7 +1030,7 @@ class ArtifactService:                              # task 04 — storage/files.
     def resolve_path(self, artifact: Artifact) -> Path: ...
     def cleanup_delete_pending(self, limit: int = 100) -> CleanupReport: ...
 
-class ExportService:                                # task 07 — services/exports.py
+class ExportService:                                # owner 10 — services/exports.py (was §14 "07")
     def render(self, revision: TranscriptRevision, kinds: tuple[ArtifactKind, ...]
                ) -> tuple[PreparedArtifact, ...]: ...
     def prepare_exports(self, public_id: str, revision_id: str,
@@ -1259,13 +1284,22 @@ attempt's unresolved worker-safety block.
 **Reconciliation of the four entry points.** All four read the same predicate and
 none of them writes another run's proof:
 
+> Owner cells in this table are **canonical task identities** (as reconciled by
+> `docs/sqlite/ownership-matrix.md`), not §14 labels. Each `(§14 "NN")` suffix is a
+> preserved quote of this section's original pre-reconciliation label and must not
+> be re-read as the owner. This table's `Writes` column is baseline behavioral text
+> and is preserved as written; see `docs/sqlite/ownership-matrix.md` §8 for the
+> field mapping the declarations actually support (the `runs` table has no
+> `confirmed_by` / `confirmed_at_us` columns — that wording needs separate
+> approval to reword).
+
 | Entry point | Owner | Reads | Writes |
 |---|---|---|---|
-| recovery (`recover_startup`) | 05 | `worker_pid`, `cancel_requested_at_us`, probe | its own open run's status, `ended_at_us`, `worker_stopped_at_us` if proven |
-| retry (`create_run`) | 05 → `Repository` | `may_still_write(:job)` over all runs | a **new** run row only, or `Conflict{code:'worker_unconfirmed'}` |
-| worker claim (`claim_worker`) | 02/05 | `may_still_write()` **globally** + PID probe of every unresolved row | `worker_pid` on the claimed run, else fail closed with no claim |
-| deletion (`authorize_deletion`) | 02 | `may_still_write(:job)` over all runs + no open run | `deletion_state`, `deletion_log`, artifact states |
-| operator confirmation | 02, gated by **Q11** | `operator_confirmation` row | that run's `worker_stopped_at_us` with `confirmed_by`/`confirmed_at_us` |
+| recovery (`recover_startup`) | 04 commits the transaction; 11 decides timing (§14 "05") | `worker_pid`, `cancel_requested_at_us`, probe | its own open run's status, `ended_at_us`, `worker_stopped_at_us` if proven |
+| retry (`create_run`) | 04 (§14 "05 → Repository") | `may_still_write(:job)` over all runs | a **new** run row only, or `Conflict{code:'worker_unconfirmed'}` |
+| worker claim (`claim_worker`) | 04 (§14 "02/05") | `may_still_write()` **globally** + PID probe of every unresolved row | `worker_pid` on the claimed run, else fail closed with no claim |
+| deletion (`authorize_deletion`) | 04 (§14 "02") | `may_still_write(:job)` over all runs + no open run | `deletion_state`, `deletion_log`, artifact states |
+| operator confirmation | 04 — the declared `confirmation=` parameter of `mark_worker_stopped`, gated by **Q11** (§14 "02") | `operator_confirmation` row | that run's `worker_stopped_at_us` with `confirmed_by`/`confirmed_at_us` |
 
 **Runtime enforcement of the single-GPU-worker guarantee.** The one-open-run
 index is *per job*, so it says nothing about a terminal row whose writer is
@@ -1468,6 +1502,12 @@ belong to tasks 02–04 and 11 and require the SQLite implementation to exist.
 
 ## 14. Ownership / dependency plan
 
+> **Superseded (historical review only).** This table is retained for historical
+> review at its original numbering; it is SUPERSEDED as the current ownership
+> authority by `docs/sqlite/ownership-matrix.md` because its row numbers do not
+> match the branch/PR numbering (notably its "03 — importer" and "07 — exports"
+> rows: actual task 03 is artifact storage, task 07 is the importer, exports belong to task 10).
+
 | Task | Proposed ownership and dependency |
 |---|---|
 | 02 — schema/repository | `storage/database.py`, `schema.py`, `repository.py`, typed records, constraint tests (composite FKs of §3.1), **`finalize_success`** (§3.5), **`commit_edit_revision`/`select_revision`/`attach_artifacts`** (§3.4a–c), **`create_run`/`claim_worker`/`authorize_deletion` with the §3.7 predicate**, `resolve_artifact` (§5.5), `mark_worker_stopped`. Depends on this review. |
@@ -1515,7 +1555,11 @@ belong to tasks 02–04 and 11 and require the SQLite implementation to exist.
     cannot be proven (§9.5)? Needs an auditable assertion path; blocks task 05's
     recovery path and task 11's drills.
 
-Downstream status, stated precisely. This document defines the interfaces tasks
+Downstream status, stated precisely. **Historical numbering.** The dependency
+sentence below uses §14's pre-reconciliation task numbers and is retained as
+review history; for current ownership and dependencies read
+`docs/sqlite/ownership-matrix.md` §5 and the canonical task list above in task
+01's brief. This document defines the interfaces tasks
 02–10 are meant to build against; it does **not** validate any of them, and
 "unblocked" here means only "may begin against a declared contract", not "will
 work". 02 can start once this revision is reviewed (the §3.7 predicate, the three

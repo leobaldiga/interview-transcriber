@@ -7,6 +7,14 @@ this head. Semantics, ownership and transaction boundaries live in
 `docs/sqlite/contracts.md` (§3, §4, §5, §9, §10); this file defines *shape*:
 required fields, optionality, defaults, identifiers and versioning.
 
+**Ownership labels in this file are historical (§14 numbering).** Where a task is
+named here (e.g. "the runtime worker adapter (task 05)", "the legacy importer
+(task 03)", "proposed declarations for tasks 02–10"), it uses `contracts.md`
+§14's pre-reconciliation numbering. Canonical owners and dependencies are in
+`docs/sqlite/ownership-matrix.md`; §7 below carries a canonical remap table.
+This file is unchanged as the declaration authority: shapes, fields, defaults,
+identifiers and versioning rules are unaffected.
+
 **Declaration format.** The `python` blocks below are *not* illustrations: read in
 order they are the concatenation of one module, `storage/records.py`, and they are
 meant to be materializable exactly as written. The module begins with
@@ -791,6 +799,15 @@ conflict today (characterized in
 
 ## 7. What each downstream task may import
 
+> **Historical numbering.** The task numbers in this table are `contracts.md`
+> §14's pre-reconciliation numbering, not the current task branches. The
+> owner statements below (e.g. "it owns the schema and the `Repository`
+> methods") describe that historical decomposition and are preserved for review.
+> The canonical mapping of the same import sets to current tasks is given
+> immediately after the table; `docs/sqlite/ownership-matrix.md` is the current
+> ownership authority. Nothing here changes a record shape or declaration —
+> only which current task consumes each declared type.
+
 | Task | Imports from `records.py` |
 |---|---|
 | 02 | every dataclass in this file: it owns the schema and the `Repository` methods that consume them. Nothing here is "import-only" to 02. |
@@ -801,6 +818,23 @@ conflict today (characterized in
 | 07 | `Artifact`, `PreparedArtifact`, `PreparedExports`, `ArtifactKind`, `ArtifactRole`, `AttachmentRole`, `ArtifactAttachment`, `RevisionOutcome`. Export render/prepare/repair only — `prepare_exports` writes nothing and `repair_exports` performs exactly one `attach_artifacts` (§5.5). |
 | 08 | `Group`, `DictionaryScope`, `DictionaryEntry*` |
 | 09 / 10 | only the types crossing the HTTP boundary; MCP maps, never reads the DB |
+
+Canonical mapping of the same import sets to current tasks (derived by remapping
+the rows above; no import set is widened, and no declaration changes):
+
+| Current task | Imports from `records.py` (same sets as the historical rows) |
+|---|---|
+| 02 — db-foundation | Every declaration in this file: it OWNS the schema, the transaction primitive and the `records.py` / `errors.py` declaration module, and the `Repository` methods that consume them belong to 04. Materializing a declaration is not implementing the repository. |
+| 03 — artifact-storage | `PreparedArtifact`, `Artifact`, `ArtifactKind`, `ArtifactRole`, `AttachmentRole`, `PreparedExports`, `allocate_artifact_id`, `CleanupReport`, `CleanupFailure`, `StorageError` (historical row 04). Writes bytes and paths; never writes a row. |
+| 04 — job-repositories | Every dataclass in this file, imported from 02's `records.py`: it owns the `Repository` methods that consume them, plus the group/event repositories and the dictionary committing path (historical rows 02 repository half and 08). It declares no record and no exception. |
+| 05 — transcript-repositories | `RevisionDraft`, `TranscriptRevision`, `Segment*`, `Speaker*`, `RevisionPrecondition`, `UnsetType`, `UNSET`, `EditRevision`, `SelectRevision`, `ArtifactAttachment`, `RevisionOutcome`, `PreparedArtifact`, `PreparedExports`, `allocate_revision_id`, `DictionaryScope`, `DictionaryEntry*` (historical rows 06 and 08-dictionaries). Non-committing only: it resolves dictionary precedence and prepares drafts; 04 persists them. |
+| 06 — legacy-scanner | `LegacySource`, `RootMappings`, `LegacyJobRecord`, `LegacyRunRecord`, `LegacyTranscriptCandidate`, `LegacyDictionaryRecord`, `LegacyArtifactRecord`, `LegacyIssue` (declared by 02). Read-only scan and normalization; it declares none of these types, imports them from 02, and additionally depends on 03 for path/root resolution. |
+| 07 — importer | `LegacySource`, `RootMappings`, `LegacyJobRecord`, `LegacyRunRecord`, `LegacyTranscriptCandidate`, `LegacyDictionaryRecord`, `LegacyArtifactRecord`, `LegacyIssue`, `ImportReport`, `ImportCheckpoint`, `PreparedArtifact` (historical row 03). Importer only — never `finalize_success`. |
+| 08 — app-storage-seam | Boundary read types for the catalog presentation surface only; it reads through the seam and writes no row. |
+| 09 — job-integration | `WorkerProbe`, `WorkerClaim`, `RecoveryReport`, `OperatorConfirmation`, `FinalizeSuccess`, `FinalizeOutcome`, `Run*` (historical row 05, worker-adapter half). Calls `finalize_success`; never reimplements it. |
+| 10 — transcript-integration | Revision/export boundary types for `render`, `prepare_exports` and `repair_exports` (historical row 07). One `attach_artifacts` call, owned by 04. |
+| 11 — queue-recovery | `WorkerProbe`, `WorkerClaim`, `RecoveryReport`, `OperatorConfirmation`, `JobEventDraft` (historical row 05, policy half). Decides timing; commits nothing itself. |
+| 12 — cutover-operations | `ImportReport`, `ImportCheckpoint`, `CleanupReport`, `CleanupFailure`; drives task 07, reimplements nothing. |
 
 Adding a field is a compatible change only if it is optional with a default; any
 required-field addition or type change bumps `SCHEMA_VERSION` and must update

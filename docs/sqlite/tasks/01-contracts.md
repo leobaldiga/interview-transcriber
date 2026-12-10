@@ -189,8 +189,12 @@ See `contracts.md` §15.
 
 ### Downstream
 
+> **Historical review history.** The task numbers and labels in the first list below are §14's pre-reconciliation numbering, kept as written at merge time for review. They are not the current task branches; the canonical owner/dependency mapping is `docs/sqlite/ownership-matrix.md`, which is the current ownership authority and supersedes this list. Read the first list as history, not as current ownership; the canonical list below states current assignments.
+
 "Unblocked" here means only "may begin against a declared contract", not "will
 work" — this document defines interfaces, it does not validate an implementation.
+
+**Historical §14 numbering (pre-reconciliation; review history only — superseded by the canonical mapping below; current ownership per `docs/sqlite/ownership-matrix.md`):**
 
 - **02 (schema/repository)** — may begin; this contract is its input. Owns
   `finalize_success`, the three §3.4a–c commands, `create_run`/`claim_worker`/
@@ -214,8 +218,43 @@ work" — this document defines interfaces, it does not validate an implementati
 - **12 (cutover)** — needs everything, plus Q1/Q6/Q7 and explicit operator
   approval.
 
+**Canonical task list (current — per `docs/sqlite/ownership-matrix.md`, the current ownership authority):**
+
+- **02 (db-foundation)** — may begin; this contract is its input. Owns `storage/database.py`, `storage/schema.py`, and the `storage/records.py` / `storage/errors.py` declarations: versioned schema/migrations, connection management, the transaction primitive, and every record type declared in `records.md` §1–§6. Owns no entity or business mutation command.
+- **03 (artifact-storage)** — needs 02. `storage/paths.py`, `storage/files.py`, and `ArtifactService.prepare`: filesystem-only preparation; commits nothing; uses `PreparedArtifact` imported from 02.
+- **04 (job-repositories)** — needs 02. `storage/repository.py` and every committing command (§6, §7) with its transactional validation; the recovery per-run transaction helper (§8); the only commit owner.
+- **05 (transcript-repositories)** — needs 02, 04. Transcript content and policy: revision/merge/rename row construction, speaker rename/merge semantics, dictionary precedence per §11; non-committing row builders only.
+- **06 (legacy-scanner)** — needs 02, 03. Read-only legacy scan/normalization/report module and `inspect_legacy` dry run; the legacy record types are imported from 02 and used only here. Task 03 supplies the path/root resolution the scan uses.
+- **07 (importer)** — needs 02, 04, 06. `storage/legacy_import.py`: `import_legacy` apply with per-record checkpoints, idempotent on `(root_id, source_path, source_sha256)`, written through 04's committing repository commands; not an exports task.
+- **08 (app-storage-seam)** — needs 02, 03, 04. Legacy-side adapter seam and `CatalogService` presentation/orchestration calling 04's committing commands; no direct SQL. Task 03 supplies the publication/file primitives its no-clobber acceptance test uses.
+- **09 (job-integration)** — needs 03, 04, 08. `JobService` orchestration and the runtime worker adapter (spawn, PID, reap, probe); adapter tests may claim OS process-lifecycle validation.
+- **10 (transcript-integration)** — needs 03, 05, 09. Route/API/MCP adaptation, revision selection, `ExportService.render`, `prepare_exports` (write-free) and `repair_exports` with exactly one `attach_artifacts` call per action.
+- **11 (queue-recovery)** — needs 04, 09. Durable queue; startup recovery policy — which runs to close, when, and with what outcome; one-process guard policy; recovery drills (startup-recovery rehearsals over synthetic runs; backup/restore and lock/read-only/full-disk drills belong to 12).
+- **12 (cutover-operations)** — needs 02–11 plus Q1, Q6, Q7 and explicit operator approval; Q8 gates real-filesystem deployment validation; Q9 gates retention execution only. Terminal.
+
 This task makes no claim of migration correctness, crash safety, process-lifecycle
 safety, filesystem durability, backup/restore validation, or deployment
 regression-freedom; no fault was injected and no SQLite database was created.
 The contract is review-closed at this head; the remaining gates are the product
 decisions above (Q1/Q2/Q6/Q7/Q9/Q11), not missing definitions.
+
+## Post-merge reconciliation (documentation only)
+
+The task 01 contracts in this file are unchanged and remain authoritative for
+behavior. Only ownership labels were reconciled, against the canonical matrix
+at `docs/sqlite/ownership-matrix.md`, which supersedes the §14 table in
+`docs/sqlite/contracts.md` (retained for historical review). No behavioral
+contract, record shape, signature, schema semantic or product policy was
+modified by this reconciliation; the ownership labels here reflect the merged
+contracts as of feature/sqlite @ ef1fb74.
+
+Scope of that reconciliation, stated precisely: the historical §14-numbered list in
+**Downstream** above was NOT rewritten. It retains §14's pre-reconciliation
+numbering under an explicit historical banner, because those entries record what
+was unblocked at merge time and rewriting them would destroy that evidence. The
+separate **Canonical task list** immediately below it is the current set of
+assignments. A statement that "this list" carries current ownership is ambiguous
+unless it names which of the two it means; current owner and dependency
+assignments — including the corrected task 02 foundation-only scope, task 04's
+own private insertion primitives, and the task 04 → task 05 edge — live in
+`docs/sqlite/ownership-matrix.md` and the reconciled task briefs.
