@@ -3,7 +3,7 @@ Status: task scaffold only; implementation not started.
 Supersedes: docs/sqlite/tasks/02-db-foundation.md as written at c082af7 (pre-contract-rewrite).
 Integration base for this proposal: feature/sqlite @ ef1fb74 (PR #17 merged).
 Task branch: task/sqlite-02-db-foundation   PR: #18   (branch and PR numbers retained)
-Depends on: task 01 contracts (merged)     Blocks: 03, 04, 05, 06, 07, 08 (and 12, terminal)
+Depends on: task 01 contracts (merged)     Blocks: 03, 04, 05, 06, 07, 08
 
 ## Scope
 

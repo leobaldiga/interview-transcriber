@@ -15,7 +15,7 @@ Depends on: 02, 03     Blocks: 07
 
 ## Ownership and exclusions
 
-Owns the legacy reader/normalization/report module, the dry-run scan entry point, and synthetic fixtures/tests. The legacy record types (`LegacyJobRecord`, `LegacyRunRecord`, `LegacyTranscriptCandidate`, `LegacyDictionaryRecord`, `LegacyArtifactRecord`, `LegacyIssue`) are declared by task 02 and merely used here; task 06 declares none of them and depends only on 02.
+Owns the legacy reader/normalization/report module, the dry-run scan entry point, and synthetic fixtures/tests. The legacy record types (`LegacyJobRecord`, `LegacyRunRecord`, `LegacyTranscriptCandidate`, `LegacyDictionaryRecord`, `LegacyArtifactRecord`, `LegacyIssue`) are declared by task 02 and merely used here; task 06 declares none of them. It imports them from 02 and depends on 02 and 03 — 03 supplies the path/root resolution its scan uses.
 
 Non-destructive: no app-state writes, no deletion, no migration, report-only. Reports may be written only to an explicit safe destination outside scanned source files, rejecting collisions with source data.
 

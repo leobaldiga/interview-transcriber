@@ -21,7 +21,8 @@ review record only — it does not restate the matrix.
 | 1 | (superseded, not preserved) | Initial `D-revision-spec.md`-derived allocation; treated as historical input, not immutable authority. |
 | 2 | `afeb709` — `docs(sqlite): record ownership reconciliation revision 2` | Unapproved review snapshot of the ownership matrix, the task briefs and the corrected contract/record labels. |
 | 3 | `fbb8742` — `docs(sqlite): address ownership reconciliation review findings` | Corrections for reviewer findings 1–7 and the cleanup items in section 11 of the review brief. |
-| 4 | this commit — `docs(sqlite): correct ownership reconciliation inconsistencies (R1–R6)` | Independent supervisor correction pass over revision 3's published head: recovery boundary, real dependency edges, task-05 private-primitive/hook text, historical-label scope, error/field/validation ownership, and two recorded open design decisions. |
+| 4 | `e949f75` — `docs(sqlite): correct ownership reconciliation inconsistencies (R1–R6)` | Independent supervisor correction pass over revision 3's published head: recovery boundary, real dependency edges, task-05 private-primitive/hook text, historical-label scope, error/field/validation ownership, and two recorded open design decisions. |
+| 5 | `docs(sqlite): external-review corrections F1-F6` | F1-F6 closed or qualified; A-D standing made uniform; evidence types separated |
 
 Revision-2 content remains recoverable: `git show afeb709:docs/sqlite/ownership-matrix.md`.
 Revision-3 content remains recoverable at `fbb8742`.
@@ -111,8 +112,8 @@ Revision-3 content remains recoverable at `fbb8742`.
 | --- | --- |
 | 1 — shared declarations create a delivery cycle | Fixed (reallocation 1, 2; task 06 added to the canonical import map in `records.md` §7) |
 | 2 — task 04 must own complete transactional validation | Fixed (reallocation 4) |
-| 3 — inventory every write path | Fixed (reallocation 6; matrix §6) |
-| 4 — recovery's internal implementation boundary | Fixed (reallocation 7) |
+| 3 — inventory every write path | Fixed (reallocation 6; matrix §6) — qualified in revision 5: the inventory is complete only for behaviour the declared commands can express; decisions A/B/C remain open |
+| 4 — recovery's internal implementation boundary | Fixed (reallocation 7) — qualified in revision 5: the allocation is settled, the callable boundary is open decision C |
 | 5 — mixed historical and canonical labels | Fixed (reallocation 8) |
 | 6 — preserve the actual open-decision gates | Fixed (reallocation 9) |
 | 7 — confirmation field mapping | Fixed (reallocation 10) |
@@ -124,11 +125,14 @@ Revision-3 content remains recoverable at `fbb8742`.
 
 ### Requiring design or operator approval (not closed by this proposal)
 
-- **Baseline wording ambiguity (finding 7).** `contracts.md` describes operator
+- **D —** the baseline operator-confirmation wording (finding 7): `contracts.md` describes operator
   confirmation as writing the run's `confirmed_by` / `confirmed_at_us`, but no
   such `runs` columns exist. The matrix documents the actual mapping; whether the
   baseline prose should be reworded is left for approval, since editing it would
   change a merged behavioral document.
+- **A —** atomic job + initial-run acceptance (`accept_job` on `JobService` versus two single-transaction `Repository` commands; matrix §6.6). Gates task 09's atomic-acceptance claim.
+- **B —** atomic imported-record + checkpoint (no declared command writes `import_checkpoints`; matrix §6.6). Gates task 07's atomic-checkpoint claim.
+- **C —** the callable boundary between 11's recovery orchestration and 04's per-run transaction (matrix §8). Gates task 11's recovery-delegation claim and 09's `recover_startup` composition.
 - **Q1, Q5, Q6, Q7, Q8, Q9** remain open product/operator decisions; the
   proposal records which tasks each one gates and changes none of them.
 - **Downstream synchronization.** The reviewed proposal must land before task
@@ -165,11 +169,42 @@ taken as an instruction to apply.
 job acceptance) and open decision B (import checkpoint atomicity), and say whether
 the baseline `contracts.md` operator-confirmation wording should be reworded. Until
 then those three points are documented as open and are not asserted as settled
-anywhere in the proposal.
+anywhere in the proposal. Revision 5 restates the same request uniformly: one
+bounded option for **A**, one for **B**, one for **C**, and a yes/no on the
+baseline-wording clarification **D**; A, B and C bear on task 04's transaction
+deliverables as provider and on 07/09/11 as consumers, and D changes no
+implementation.
+
+## Revision 5 — external review dispositions (F1–F6)
+
+An external COMMENT review of `e949f75` was the finding list for this pass. Every
+finding was checked against the artifacts before anything was edited. Nothing here
+approves a design option, provider, or consumer assignment.
+
+| Finding | Disposition |
+|---|---|
+| F1 — dependency evidence: §11 expanded to 30 edges, not the 21 the revision-4 note reported | Confirmed, corrected as presentation and evidence. A mechanical check over six representations (§5 `Depends on`, §5 `Blocks`, §11 diagram, §11 prose list, brief `Depends on:` headers, brief `Blocks:` headers) now agrees exactly: 30 expanded edges, or 20 once the ten terminal edges into 12 are dropped from the `Blocks:` view; no cycle. §11 states the count, the terminal convention and the normalization; §5 `Blocks` cells and brief headers for 02, 04, 07, 10 and 11 no longer name terminal task 12. No real prerequisite was added or removed. |
+| F2 — current prerequisite prose | Confirmed, corrected. `records.md` §7's task-06 row and brief 01's canonical list said task 06 needed only 02; both now state 02 + 03, with task 03 named as the path/root supplier, matching brief 06's header and matrix §12. Task 01's canonical row for task 08 now states 02 + 03 + 04. |
+| F3 — `contracts.md` §6 local numbering banner | Confirmed, corrected. The banner immediately above the class declarations called that block's ownership labels historical while the inline owner comments are canonical. The banner now says the bare numbers are current task numbers and that a trailing `(was §14 "NN")` preserves the old row. Signatures and behavioural text are untouched. |
+| F4 — completeness and decision summaries | Confirmed, corrected. Matrix §6's heading and opener no longer claim the inventory is complete over all intended behaviour; they state it is complete only for behaviour the declared commands can express, name the two missing writes and the unsettled recovery boundary inline, and point to A/B/C. Decisions A, B, C and D are now lettered consistently in matrix §6.6, §8, §13, §14, in this record and in brief 04, and A/B/C are recorded as bearing on task 04's interface, so task 04 is not presented as design-settled. No method name, signature or option was invented. |
+| F5 — Q7 backup/restore ownership | Confirmed, corrected. Matrix §14's Q7 row assigned drill construction to 11 while matrix §12 and brief 12 assign backup/restore validation to 12. §14 now names 12 as validator, with 11 supplying the recovery policy and recovery drills, and §12's row 11, brief 01's canonical row and brief 11 distinguish recovery drills (11) from backup/restore and lock/read-only/full-disk drills (12). The backup policy and the cutover gate are unchanged. |
+| F6 — validation wording | Confirmed, corrected. Matrix §15 and this record now separate: local runs versus CI (no CI or check-run result is claimed); legacy route characterization versus future SQLite-integrated route/behaviour tests (none exist); external review versus supervisor self-review. No characterization result is offered as proof of SQLite implementation, ownership or dependency completeness, crash safety or deployment readiness. |
 
 ## Validation performed
 
-### Revision 4 (this correction pass, 2026-12-10)
+### Revision 5 (this correction pass, 2026-12-10)
+
+Run in this worktree with the existing environment; nothing installed.
+
+- `git diff --check` → clean (exit 0), both before and after the final edit.
+- `/opt/data/repos/interview-transcriber/.venv/bin/python -m pytest tests/test_sqlite_record_declarations.py tests/test_sqlite_contracts.py -q` → `23 passed, 3 warnings in 0.27s` (exit 0). These characterize the **legacy** filesystem/`jobs.json` routes and the declarations' materializability. They do **not** exercise any SQLite-backed route, and there is no SQLite-integrated route or behaviour test yet.
+- Normalized dependency comparison (scratch script outside the repo, `/opt/data/cache/scratch/graph_check.py`, parsing the current documents): matrix §5 `Depends on` 30, §5 `Blocks` 20 (after dropping the ten terminal edges), §11 diagram 30, §11 prose 30, brief `Depends on:` headers 30, brief `Blocks:` headers 20 — all equal at both granularities; no cycle; no `Blocks:` cell names 12. Result PASS.
+- Targeted current-prose checks: no remaining occurrence of "depends only on 02" for task 06; no brief `Blocks:` cell naming 12; Q7 assigned to 12 in matrix §14 and brief 12 only.
+- Not run and not claimed: any CI or GitHub check-run result for this branch; any SQLite-backed integration test; any real-database, fault-injection, backup/restore or cutover rehearsal.
+
+Limitation: the dependency comparison is a text-level parse of the maintained documents, not an execution of the tasks. It proves the documents state one consistent graph; it does not prove the graph is correct engineering judgment, and it is supervisor self-review, separate from the external review posted on the pull request.
+
+### Revision 4 (previous correction pass, 2026-12-10)
 
 Environment: worktree `/opt/data/proposals/sqlite-ownership`, interpreter
 `/opt/data/repos/interview-transcriber/.venv/bin/python` (Python 3.14.7,
@@ -190,6 +225,7 @@ pytest 9.2.0). Nothing installed.
   and **no cycles**. The check found two real defects, since fixed: 02→05 and 02→07
   were missing from the graph, and the `Blocks:` lists of briefs 02 and 03 were
   incomplete.
+
 - Stale-construct grep for `version_mismatch`, `only a proven-dead result`,
   `04's declared helper`, `Reuse of task 04's private`, `every task-number
   reference` → no live occurrences outside explicitly corrected/historical text.
@@ -201,6 +237,15 @@ live-SQLite migration, Windows/WAL filesystem validation, GPU work, or any test 
 implementation code — none exists yet, and none is required by a documentation
 change. An acyclic graph is **not** evidence that prerequisites are complete; a
 passing declaration test is **not** evidence about ownership.
+
+**Revision 5 correction to the revision-4 dependency figures:** the revision-4
+check counted the range expression `02..11→12` as one edge on the matrix side, so
+"21 versus 20" compared two different granularities and was not evidence of
+agreement. Expanded and normalized, the matrix side is 30 edges (20 non-terminal
+plus 10 into task 12) and the brief side is 30 as well; with the ten terminal
+edges dropped from the `Blocks:` view both sides are 20. The normalization rule
+and the mechanical result are stated in matrix §11 and in the revision-5 section
+above.
 
 ### Revision 3 (previous pass, 2026-12-09)
 
@@ -222,3 +267,4 @@ edges or the phantom 03→07. Corrected in revision 4.
 - This is supervisor review, not external review. Only the matrix, revision spec,
   contracts and records — not the complete final brief set or an archive
   manifest — were available to the external reviewer.
+- Revision 5 was drafted by the supervisor from an external finding list; the mechanical dependency check and the final review were performed by the supervisor, and no delegated agent claim was accepted without diff inspection.

@@ -3,7 +3,7 @@ Status: task scaffold only; implementation not started.
 Supersedes: docs/sqlite/tasks/04-job-repositories.md as written at c082af7 (pre-contract-rewrite).
 Integration base for this proposal: feature/sqlite @ ef1fb74 (PR #17 merged).
 Task branch: task/sqlite-04-job-repositories   PR: #20   (branch and PR numbers retained)
-Depends on: 02 (schema, declarations, errors)     Blocks: 05, 07, 08, 09, 11, 12 — the dependency runs one way: task 05 depends on this task, not the reverse; task 04 consumes nothing from task 05. There is no dependency on task 03: the `PreparedArtifact` type is declared by task 02.
+Depends on: 02 (schema, declarations, errors)     Blocks: 05, 07, 08, 09, 11 — the dependency runs one way: task 05 depends on this task, not the reverse; task 04 consumes nothing from task 05. There is no dependency on task 03: the `PreparedArtifact` type is declared by task 02.
 
 ## Scope
 
@@ -76,6 +76,8 @@ the canonical mapping.
 - Q9 — retention policy for superseded artifact generations: blocks deletion authorization beyond the §4 protocol; until decided, promotion authorizes nothing.
 - Q10 — recording-deletion UI surface: §4.4 defines the protocol; exposure is undecided; does not block the gate implementation.
 - Q11 — who may clear `cleanup_blocked` when liveness cannot be proven: gates task 11's recovery path and §9.5's clearing path; task 04's `mark_worker_stopped` `confirmation=` path records the liveness proof and the operator assertion record, and does not itself resolve who is eligible to assert it (Q11). Recovery and clearing timing is task 11's.
+- A, B and C — composition decisions on the transaction-owning side: **A** atomic job+initial-run acceptance, **B** atomic imported-record+checkpoint, **C** the callable boundary between 11's recovery orchestration and this task's per-run closure. Each may require one additional committing command or a settled callable surface here, so this task's *interface* is not fully design-settled while they are open; the commands already listed under Scope, and their atomicity requirements, are unchanged and testable now (`docs/sqlite/ownership-matrix.md` §6.6, §8).
+- D — the baseline operator-confirmation wording in `contracts.md` §9.4/§3.4: a documentation clarification only. The declared field mapping and `mark_worker_stopped(confirmation=...)` behaviour are unchanged whether or not it is approved.
 
 ## Handoff
 

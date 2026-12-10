@@ -224,12 +224,12 @@ work" — this document defines interfaces, it does not validate an implementati
 - **03 (artifact-storage)** — needs 02. `storage/paths.py`, `storage/files.py`, and `ArtifactService.prepare`: filesystem-only preparation; commits nothing; uses `PreparedArtifact` imported from 02.
 - **04 (job-repositories)** — needs 02. `storage/repository.py` and every committing command (§6, §7) with its transactional validation; the recovery per-run transaction helper (§8); the only commit owner.
 - **05 (transcript-repositories)** — needs 02, 04. Transcript content and policy: revision/merge/rename row construction, speaker rename/merge semantics, dictionary precedence per §11; non-committing row builders only.
-- **06 (legacy-scanner)** — needs 02. Read-only legacy scan/normalization/report module and `inspect_legacy` dry run; the legacy record types are imported from 02 and used only here.
+- **06 (legacy-scanner)** — needs 02, 03. Read-only legacy scan/normalization/report module and `inspect_legacy` dry run; the legacy record types are imported from 02 and used only here. Task 03 supplies the path/root resolution the scan uses.
 - **07 (importer)** — needs 02, 04, 06. `storage/legacy_import.py`: `import_legacy` apply with per-record checkpoints, idempotent on `(root_id, source_path, source_sha256)`, written through 04's committing repository commands; not an exports task.
-- **08 (app-storage-seam)** — needs 02, 04. Legacy-side adapter seam and `CatalogService` presentation/orchestration calling 04's committing commands; no direct SQL.
+- **08 (app-storage-seam)** — needs 02, 03, 04. Legacy-side adapter seam and `CatalogService` presentation/orchestration calling 04's committing commands; no direct SQL. Task 03 supplies the publication/file primitives its no-clobber acceptance test uses.
 - **09 (job-integration)** — needs 03, 04, 08. `JobService` orchestration and the runtime worker adapter (spawn, PID, reap, probe); adapter tests may claim OS process-lifecycle validation.
 - **10 (transcript-integration)** — needs 03, 05, 09. Route/API/MCP adaptation, revision selection, `ExportService.render`, `prepare_exports` (write-free) and `repair_exports` with exactly one `attach_artifacts` call per action.
-- **11 (queue-recovery)** — needs 04, 09. Durable queue; startup recovery policy — which runs to close, when, and with what outcome; one-process guard policy; operational recovery drills.
+- **11 (queue-recovery)** — needs 04, 09. Durable queue; startup recovery policy — which runs to close, when, and with what outcome; one-process guard policy; recovery drills (startup-recovery rehearsals over synthetic runs; backup/restore and lock/read-only/full-disk drills belong to 12).
 - **12 (cutover-operations)** — needs 02–11 plus Q1, Q6, Q7 and explicit operator approval; Q8 gates real-filesystem deployment validation; Q9 gates retention execution only. Terminal.
 
 This task makes no claim of migration correctness, crash safety, process-lifecycle

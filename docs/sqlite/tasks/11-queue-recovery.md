@@ -3,7 +3,7 @@ Status: task scaffold only; implementation not started.
 Supersedes: docs/sqlite/tasks/11-queue-recovery.md as written at c082af7 (pre-contract-rewrite).
 Integration base for this proposal: feature/sqlite @ ef1fb74 (PR #17 merged).
 Task branch: task/sqlite-11-queue-recovery   PR: #27   (branch and PR numbers retained)
-Depends on: 04, 09     Blocks: 12
+Depends on: 04, 09     Blocks: — (12 is terminal)
 
 ## Scope
 
@@ -17,7 +17,7 @@ Depends on: 04, 09     Blocks: 12
 
 ## Ownership and exclusions
 
-Task 11 owns recovery POLICY only: which runs to close, when, and with what outcome; the one-process guard policy; operational recovery drills. It consumes task 09's probe interface and implements NO OS probing of its own — spawn, PID recording, reap and probe implementation belong to task 09. Task 04 owns the DB gate that calls an injected probe; database/repository tests may use a fake probe and must not claim OS process-lifecycle validation.
+Task 11 owns recovery POLICY only: which runs to close, when, and with what outcome; the one-process guard policy; recovery drills (startup-recovery rehearsals over synthetic run rows). Backup/restore validation and the lock/read-only/full-disk drills are task 12's, not 11's. It consumes task 09's probe interface and implements NO OS probing of its own — spawn, PID recording, reap and probe implementation belong to task 09. Task 04 owns the DB gate that calls an injected probe; database/repository tests may use a fake probe and must not claim OS process-lifecycle validation.
 
 Also excluded: the pipeline/worker integration itself (task 09), every transaction-spanning command — `create_run`, `claim_worker`, `authorize_deletion`, `mark_worker_stopped` (task 04; retry after recovery is a separate `create_run` transaction that re-evaluates the §3.7 predicate, not something recovery unlocks by itself), transcript/export work (task 10), importer/cutover (tasks 07/12). No distributed processing, no checkpoint-based audio resume, no automatic live deployment recovery.
 

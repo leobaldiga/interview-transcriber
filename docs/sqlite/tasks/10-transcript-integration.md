@@ -3,7 +3,7 @@ Status: task scaffold only; implementation not started.
 Supersedes: docs/sqlite/tasks/10-transcript-integration.md as written at c082af7 (pre-contract-rewrite).
 Integration base for this proposal: feature/sqlite @ ef1fb74 (PR #17 merged).
 Task branch: task/sqlite-10-transcript-integration   PR: #26   (branch and PR numbers retained)
-Depends on: 03, 05, 09     Blocks: 12
+Depends on: 03, 05, 09     Blocks: — (12 is terminal)
 
 ## Scope
 

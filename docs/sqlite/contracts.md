@@ -970,8 +970,9 @@ Typed records, optionality, defaults, and versioning are in
 `docs/sqlite/records.md`; this section fixes the call surface and its owners.
 
 ```python
-# Ownership labels in this block are §14's pre-reconciliation numbering
-# (historical). Canonical owners: docs/sqlite/ownership-matrix.md.
+# Ownership annotations here are CANONICAL current task numbers per
+# docs/sqlite/ownership-matrix.md. A trailing (was §14 "NN") preserves the
+# pre-reconciliation §14 row for history; the bare number is the current task.
 class Repository:                                  # owner 04 — storage/repository.py (was §14 "02")
     # Reads / catalog
     def create_job(self, draft: JobDraft) -> Job: ...
@@ -1554,7 +1555,11 @@ belong to tasks 02–04 and 11 and require the SQLite implementation to exist.
     cannot be proven (§9.5)? Needs an auditable assertion path; blocks task 05's
     recovery path and task 11's drills.
 
-Downstream status, stated precisely. This document defines the interfaces tasks
+Downstream status, stated precisely. **Historical numbering.** The dependency
+sentence below uses §14's pre-reconciliation task numbers and is retained as
+review history; for current ownership and dependencies read
+`docs/sqlite/ownership-matrix.md` §5 and the canonical task list above in task
+01's brief. This document defines the interfaces tasks
 02–10 are meant to build against; it does **not** validate any of them, and
 "unblocked" here means only "may begin against a declared contract", not "will
 work". 02 can start once this revision is reviewed (the §3.7 predicate, the three
