@@ -8,7 +8,7 @@ Depends on: 02, 03, 04     Blocks: 09
 ## Scope
 
 - `storage/adapter.py`: the transitional legacy-compatibility seam that lets existing app paths read/write through the declarative storage interface while legacy files remain the authoritative data source.
-- Caller-precondition enforcement at the seam: every command's preconditions are stated by its caller and enforced at the seam boundary before the declarative interface is used (contracts.md §3.4).
+- Caller preconditions at the seam: every command's preconditions are stated by its caller; the seam REQUIRES and PASSES through those caller-captured expectations (it may validate request shape) but never refreshes or rebases them onto a newer read (contracts.md §3.4). Authoritative comparison against current persisted state, conflict decisions, and the in-transaction recheck remain task 04's responsibility — task 04's commands own transactional validation; optional early rejection at the seam never replaces the repository validation.
 - Presence of a catalog presentation surface (`services/catalog.py`-style) consistent with legacy semantics: it reads through the seam and presents groups/dictionaries; the underlying `groups`/`deletion_log` membership repositories and the dictionary persistence commands belong to task 04 (task 05 owns dictionary precedence policy, not the writes). Group changes must never relocate artifacts.
 - Preservation of split plaintext/timed authorities through the seam (§3.6): plaintext edits and timed data remain separately served; no claim of segment-level correspondence between edited plaintext and preserved timings.
 - Preservation of no-clobber publication through the seam: staging → O_EXCL → fsync → no-clobber move, using the file primitives provided by task 03.
@@ -22,14 +22,14 @@ Owns the seam module and its tests only. It does not rewire routes (that is task
 ## Boundaries inherited from the contracts
 
 - §3.6: split plaintext/timed authority — the seam preserves it and makes no claim that edited plaintext is aligned with preserved timings.
-- §3.4: caller preconditions are stated by callers; the seam enforces them, it does not invent new ones.
+- §3.4: caller preconditions are stated by callers; the seam passes those caller-stated expectations through, it does not invent new ones, and does not rebase them.
 - §5.1–5.2: filesystem-first publication with the repository as the only commit; no permanent dual writes, no mixed read/write backends within an operation, and no fallback JSON writes after a SQLite failure.
 - §5.2's one-owner-per-layer rule applies at the seam: preparation commits nothing.
 
 ## Acceptance
 
 - Existing legacy-mode characterization/contract tests pass with equivalent responses and persistence semantics; backend selection and authority are explicit and deterministic.
-- Seam tests prove preservation of split plaintext/timed authorities and no-clobber publication, and enforcement of caller preconditions at the seam. Seam tests do not claim route rewiring or system-of-record activation.
+- Seam tests prove preservation of split plaintext/timed authorities and no-clobber publication, and that caller expectations are required and passed through (with request shape validated where applicable). Seam tests must not be claimed to prove authoritative precondition enforcement, conflict decisions, or repository validation. Seam tests do not claim route rewiring or system-of-record activation.
 - Missing DB plus existing legacy data produces an actionable initialization/cutover diagnostic when SQLite is explicitly requested; no automatic import and no database creation at module import.
 - Storage errors map consistently; dependency injection permits isolated tests with temporary storage and fake services; unavailable SQLite integration fails safely rather than reporting false success.
 - Tests use temporary storage and fake services only; no live data, no GPU, no network.

@@ -1,15 +1,19 @@
 # SQLite ownership / dependency / acceptance matrix
 
-Status: **revision 4 — documentation proposal, not approved; no implementation
+Status: **revision 6 — documentation proposal, not approved; no implementation
 authorization.** This file is the single current ownership, dependency and
 acceptance matrix for tasks 02–12 of the SQLite migration.
 
 Original behavioral baseline: `feature/sqlite` @
 `ef1fb741eb924626a531cf860c9470836b6577ed` (PR #17 merged). Behavior authority
 remains `docs/sqlite/contracts.md` and `docs/sqlite/records.md` as merged at that
-commit. Revisions 3 and 4 reallocate ownership and delivery boundaries only. They
-do not change signatures, record shapes, schema semantics, error codes, predicates,
-column sets, or product policy.
+commit. Revisions 3 and 4 reallocated ownership and delivery boundaries. Revisions
+5 and 6 are documentation corrections only — evidence and presentation of the
+dependency graph, prerequisite prose, completeness wording, and seam/declaration
+status. Across revisions 3–6 this document changes no signatures, record shapes,
+schema semantics, error codes, predicates, column sets, or product policy, and
+adds or removes no ownership assignment; revision 5 changed no dependency edge,
+only how the edges are counted and stated.
 
 ## 1. Precedence of ownership authorities
 
@@ -28,8 +32,12 @@ column sets, or product policy.
 
 Current interface and procedure sections of `contracts.md` carry **canonical**
 owner labels — for example the §6 class comments and the §9.4 entry-point table.
-Historical numbering appears only in the explicitly historical tables listed in
-(3). No section carries both without an adjacent label saying which it is.
+Historical numbering appears in the explicitly historical tables listed in (3), and
+also in explicitly marked historical *prose* passages elsewhere — for example the
+"Downstream status" paragraph in `contracts.md` §15, which says in the text itself
+that its numbering is §14's pre-reconciliation numbering. Every such passage
+labels itself as historical in its own words or by an adjacent marker; no passage
+carries both a canonical and a historical label without stating which it is.
 
 ## 2. Numbering collision and the scope changes it forces
 

@@ -190,9 +190,52 @@ approves a design option, provider, or consumer assignment.
 | F5 — Q7 backup/restore ownership | Confirmed, corrected. Matrix §14's Q7 row assigned drill construction to 11 while matrix §12 and brief 12 assign backup/restore validation to 12. §14 now names 12 as validator, with 11 supplying the recovery policy and recovery drills, and §12's row 11, brief 01's canonical row and brief 11 distinguish recovery drills (11) from backup/restore and lock/read-only/full-disk drills (12). The backup policy and the cutover gate are unchanged. |
 | F6 — validation wording | Confirmed, corrected. Matrix §15 and this record now separate: local runs versus CI (no CI or check-run result is claimed); legacy route characterization versus future SQLite-integrated route/behaviour tests (none exist); external review versus supervisor self-review. No characterization result is offered as proof of SQLite implementation, ownership or dependency completeness, crash safety or deployment readiness. |
 
+## Revision 6 — final bounded cleanup (C1–C4)
+
+An external COMMENT review of `88b2b07` was the finding list for this closing pass.
+Each item was checked against the current artifacts before editing. Nothing here
+approves a design option; A/B/C/D remain open. This record's own title names the
+revision at which it was created; the matrix it accompanies is now **revision 6**.
+
+| Item | Disposition |
+|---|---|
+| C1 — task 08 seam/validation split | Confirmed, corrected in `tasks/08-app-storage-seam.md`. The Scope bullet, the §3.4 Boundaries bullet and the Acceptance bullet said caller preconditions are "enforced at the seam before the declarative interface is used". They now state that the seam requires and passes caller-captured expectations and may validate request shape, never refreshes or rebases them onto a newer read, that authoritative comparison against current persisted state, conflict decisions and the in-transaction recheck remain task 04's, and that optional early rejection never replaces repository validation. Acceptance now limits seam tests to proving the expectations are required and passed through. No validator, callback, verdict object, API or layer was added; no request requirement or conflict behaviour changed. |
+| C2 — task 04 recovery declaration status | Confirmed, corrected in `tasks/04-job-repositories.md`. "Recovery is not a separate method" became a declaration-status statement: no additional recovery method is currently declared; recovery runs inside the already-declared `JobService.recover_startup()`, and whether a repository-level recovery command is eventually declared is open decision C (matrix §8). The document explicitly does not make "no new method" an approved constraint. The adjacent §9.5 `confirmation=` clause is preserved verbatim, since it is a declared-parameter fact and its wording decision (D) is not in this pass. No command or signature was added or approved. |
+| C3 — matrix revision metadata and historical-label scope | Confirmed, corrected in `ownership-matrix.md`. Status is now revision 6, and the revision-scope paragraph says revisions 3–4 reallocated boundaries while 5–6 are documentation corrections that change no assignment, and that revision 5 changed no dependency edge. §1 no longer claims historical numbering appears only in its listed tables: it now also names explicitly marked historical *prose*, e.g. the "Downstream status" paragraph in `contracts.md` §15, which states in its own text that its numbering is §14's. The canonical ownership authority and the §6/§9.4 canonical-versus-`(was §14 ...)` distinction are preserved. No matrix table, graph or history was regenerated. |
+| C4 — PR description test-scope wording | Confirmed, corrected in the PR #30 description, updated in place. The "Checks not run" paragraph now distinguishes the legacy route/fixture characterization runs that actually happened from SQLite-backed integration/behaviour tests that do not exist, and local runs from GitHub CI (no check-run result is claimed). |
+
 ## Validation performed
 
-### Revision 5 (this correction pass, 2026-12-10)
+### Revision 6 (this closing pass, 2026-12-10)
+
+Worktree `/opt/data/proposals/sqlite-ownership`, interpreter
+`/opt/data/repos/interview-transcriber/.venv/bin/python`; nothing installed.
+
+- `git diff --check` → exit 0, clean.
+- `pytest tests/test_sqlite_record_declarations.py tests/test_sqlite_contracts.py -q`
+  → **23 passed, 3 warnings in 0.28s**. Legacy fixture/route characterization plus
+  declaration materializability only; no SQLite-backed route exists.
+- Normalized graph check, re-run unmodified (`/opt/data/cache/scratch/graph_check.py`,
+  read-only text parse of the current documents): matrix §5 `Depends on` 30,
+  §5 `Blocks` 20 after dropping the ten terminal edges into 12, §11 diagram 30,
+  §11 prose 30, brief `Depends on:` 30, brief `Blocks:` 20 — equal at both
+  granularities, terminal edges into 12 = 02–11 on all three depends-views, no
+  `Blocks:` cell names 12, cycle: none. RESULT PASS, identical to revision 5.
+- Targeted current-prose checks: "enforced at the seam boundary before the
+  declarative interface" and "the seam enforces them" → no occurrences; "Recovery is
+  not a separate method" → none, "CURRENTLY DECLARED" present; matrix status reads
+  revision 6; "appears only in the explicitly historical tables" → none. The one
+  surviving "not a separate method" is the preserved §9.5 `mark_worker_stopped`
+  parameter clause.
+- Not run and not claimed: any CI/check-run result, any SQLite-backed integration or
+  behaviour test, any real-database, crash, backup/restore or cutover rehearsal.
+
+Limitation: the graph check and prose checks are supervisor text parses of the
+maintained documents. They show the documents agree with each other; they are not
+evidence of engineering correctness, implementation, or deployment readiness, and
+they are supervisor self-review, not the external review on the pull request.
+
+### Revision 5 (previous correction pass, 2026-12-10)
 
 Run in this worktree with the existing environment; nothing installed.
 
@@ -268,3 +311,4 @@ edges or the phantom 03→07. Corrected in revision 4.
   contracts and records — not the complete final brief set or an archive
   manifest — were available to the external reviewer.
 - Revision 5 was drafted by the supervisor from an external finding list; the mechanical dependency check and the final review were performed by the supervisor, and no delegated agent claim was accepted without diff inspection.
+- Revision 6: the delegated local coder applied C1 (task 08, three bullets) and C2 (task 04, one clause). The supervisor inspected that diff, tightened the leftover "no new signature is added for either" sentence so it cannot read as pre-approving decision C, made C3 and C4 directly, wrote this section, and re-ran every check after the final edit.
