@@ -282,6 +282,10 @@ def test_storage_declarations_match_contract_and_define_each_class_once() -> Non
         assert getattr(records, name) is getattr(errors, name)
     assert errors.ERROR_CODE_DATABASE_LOCKED == "database_locked"
     assert errors.ERROR_CODE_UNSUPPORTED_SCHEMA == "unsupported_schema"
+    revision_id = records.allocate_revision_id()
+    artifact_id = records.allocate_artifact_id()
+    assert len(revision_id) == len(artifact_id) == 32
+    assert revision_id != artifact_id
     definitions: dict[str, type] = {}
     for value in vars(records).values():
         if not isinstance(value, type) or value.__module__ not in {

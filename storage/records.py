@@ -17,6 +17,7 @@ from typing import (
     TypeVar,
     Union,
 )
+from uuid import uuid4
 
 from .errors import (
     Conflict,
@@ -165,10 +166,12 @@ RevisionOrigin = Literal[
 ]
 
 
-def allocate_revision_id() -> str: ...
+def allocate_revision_id() -> str:
+    return uuid4().hex
 
 
-def allocate_artifact_id() -> str: ...
+def allocate_artifact_id() -> str:
+    return uuid4().hex
 
 
 @dataclass(frozen=True)
