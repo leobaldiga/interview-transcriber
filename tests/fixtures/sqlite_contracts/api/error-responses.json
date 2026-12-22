@@ -1,0 +1,16 @@
+{
+  "job_not_found": {"status": 404, "body": {"detail": "Job not found"}},
+  "words_not_found": {"status": 404, "body": {"detail": "Job not found"}},
+  "speaker_not_found": {
+    "status": 404,
+    "body": {"detail": "Speaker 'Nobody' not found in this job"}
+  },
+  "merge_too_few": {
+    "status": 400,
+    "body": {"detail": "Provide at least 2 speaker names to merge"}
+  },
+  "merge_bad_json": {
+    "status": 400,
+    "body": {"detail": "'speakers' must be a JSON array of speaker names"}
+  }
+}
