@@ -1,5 +1,5 @@
 # SQLite task 06: legacy-scanner
-Status: task scaffold only; implementation not started.
+Status: implemented on branch task/sqlite-06-legacy-scanner (PR #22); see Handoff below.
 Supersedes: docs/sqlite/tasks/06-legacy-scanner.md as written at c082af7 (pre-contract-rewrite).
 Integration base for this proposal: feature/sqlite @ ef1fb74 (PR #17 merged).
 Task branch: task/sqlite-06-legacy-scanner   PR: #22   (branch and PR numbers retained)
@@ -44,6 +44,53 @@ Excludes: SQLite writes and importer checkpoints (task 07), application wiring, 
 - Q1 — conflicting legacy TXT/JSON/SRT authority: the scanner classifies and reports all conflicting authorities; resolution policy is undecided and no heuristic may silently merge records.
 - Q6 — same-name upload and index/per-job conflict resolution: blocks task 12 (cutover); until decided, the scanner marks ambiguous records for operator resolution.
 
-## Handoff
+## Handoff (2026-12-22, implemented)
 
-Not started. At completion report: head SHA recorded on draft PR #22; supported legacy formats; CLI usage; normalized/report interfaces; actual test commands/results/skips; limitations and unresolved cases for the importer. Do not merge, deploy, scan or migrate live data, restart services, or claim import/cutover is complete.
+- `storage/legacy_scan.py` implements the scan, reports and CLI. Entry
+  points: `scan_legacy(source, mappings) -> LegacyScanResult` (frozen
+  dataclass with normalized `LegacyJobRecord`/`LegacyRunRecord`/
+  `LegacyTranscriptCandidate`/`LegacyArtifactRecord`/
+  `LegacyDictionaryRecord` tuples, `LegacyIssue` tuples, counts and a
+  `complete`/`partial`/`failed` status); `inspect_legacy(source, roots) ->
+  ImportReport` — the declared contracts.md §12 dry-run surface (`dry_run=True`,
+  no records embedded, report-only); `render_scan_text(result)`;
+  `write_scan_report(result, destination)` (JSON, schema version 1, explicit
+  destination outside the scanned roots — collisions with source data are
+  rejected with `unsafe_report_destination`); and `main()` for
+  `python -m storage.legacy_scan <source_dir> [--report PATH] [--text]`
+  (exit 0 complete, 1 partial/blocking conflicts, 2 failed source; launches
+  no app or workers).
+- Supported legacy formats: `jobs.json` index (optional — absent or malformed
+  indexes fall back to directory discovery, and index entries without
+  directories are reported), per-job `job.json` (unknown fields preserved in
+  `unknown_fields_json`, recognized settings in `settings_json_raw`),
+  `<stem>_words.json` (speaker-turn segments with verbatim
+  `word_data_json`, language/duration from `info`), `<stem>.txt`
+  (`text_only_import` candidate), `<stem>.srt` (parsed timing), and
+  global/group `dictionary.json` (insertion order recorded as ordinals).
+- Conflict classification: `duplicate_public_id`, `contradictory_source`
+  (index vs job.json, or job.json id vs directory), `malformed_json`,
+  `missing_file`, `unmappable_path`, `orphan_directory`, and
+  `conflicting_transcript_authority` (any plaintext export alongside machine
+  exports — blocking and deferred to the operator per Q1; machine-only
+  multiples, e.g. words+srt, are not flagged). Path mapping uses task 03's
+  `StoragePaths.map_legacy_path` with operator-supplied `RootMappings`.
+- Deterministic ordering everywhere (jobs by public id; artifacts by
+  job/kind/path; issues by code/source; dictionaries global-first).
+- Tests: `tests/test_legacy_scan.py` (32 tests) — byte-for-byte unchanged
+  sources (tree hashes before/after, no new files), trapped DB/network
+  access via monkeypatched `sqlite3.connect`/`socket`, determinism across
+  repeated scans, Thai/Unicode and verbatim word-data preservation,
+  unindexed-job discovery, valid records surviving malformed siblings with
+  `partial` status, every conflict class above, dictionary insertion-order
+  ordinals, report-destination rejection inside the source and on a source
+  file, and CLI exit codes.
+- Full suite green on the task branch (341 passed, 1 skipped at the time of
+  the PR; baseline 309 passed, 1 skipped).
+- Limitations / unresolved for task 07: Q1 authority conflicts are reported
+  blocking and need an operator decision; Q6 index-vs-record conflicts are
+  reported, not resolved; no checksum-based deduplication of recordings;
+  per-file `source_sha256` is the content hash of each scanned file, with
+  record-level idempotency keys left to the importer.
+
+Do not merge, deploy, scan or migrate live data, restart services, or claim import/cutover is complete.
