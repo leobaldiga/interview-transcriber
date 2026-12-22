@@ -1011,6 +1011,32 @@ class Repository:                                  # owner 04 — storage/reposi
                             confirmation: OperatorConfirmation | None = None) -> Run: ...
     def set_group(self, public_id: str, group_id: str | None,
                   *, expected_version: int) -> Job: ...
+    def accept_job(self, draft: JobDraft, run: RunDraft) -> tuple[Job, Run]: ...
+        # §9.2 atomic acceptance as ONE Repository transaction (decision A(i),
+        # approved 2026-12-22); JobService.accept_job delegates to it
+    def import_legacy_record(self, import_id: str, record: LegacyJobRecord, ...) -> ImportCheckpoint: ...
+        # decision B(i), approved 2026-12-22: one normalized legacy record plus its
+        # import_checkpoints row in one BEGIN IMMEDIATE; the importer (task 07)
+        # owns mapping policy and calls this per record
+    def close_interrupted_run(self, run_id: str, result: RunResult,
+                              event: JobEventDraft, *,
+                              worker_stopped_at_us: int | None = None) -> Run: ...
+        # decision C(i) (option a), approved 2026-12-22: the declared public
+        # recovery command — one BEGIN IMMEDIATE per open run, appends
+        # run_recovered, performs no file or process work
+```
+
+> **Amendment (approved 2026-12-22, task 04).** Three commands were added to the
+> `Repository` class block above: `accept_job` (decision A(i)), `import_legacy_record`
+> (decision B(i)) and `close_interrupted_run` (decision C(i), option (a)). Their
+> full keyword surfaces are pinned in `storage/repository.py` and
+> `docs/sqlite/records.md`; the one-transaction-per-command rule of §6.2
+> (ownership-matrix) applies to each. `Repository.register_storage_root(root_id,
+> kind, label)` was also added as a small idempotent upsert so `storage_roots`
+> rows exist before artifacts reference them; it is flagged for review in PR #20.
+> The `JobService.accept_job` declaration below is unchanged: 09's service
+> delegates to the repository command instead of composing `create_job` +
+> `create_run`.
 
 class JobService:                                   # owners 09 (worker adapter) + 11 (recovery policy) — services/jobs.py (was §14 "05")
     def accept_job(self, draft: JobDraft, run: RunDraft) -> Job: ...     # §9.2
@@ -1217,6 +1243,11 @@ There is no `complete → complete` overwrite and no implicit retry/resume.
 2. Enqueue in memory (`_queue_order`/`asyncio.Queue`) **after** the durable
    commit.
 
+> **Amendment (approved 2026-12-22, task 04).** Step 1 is implemented as the
+> single `Repository` command `Repository.accept_job(draft, run) -> tuple[Job,
+> Run]` (decision A(i)); `JobService.accept_job` delegates to it. No
+> two-transaction composition and no nesting exist on this path.
+
 If enqueue fails after the durable accept: the job stays durable in `queued` with
 a run row; the API returns `503 {code:'QUEUE_UNAVAILABLE', job_id, durable:true}`
 so the caller is never told the job vanished, and the recording is never
@@ -1254,6 +1285,14 @@ Recovery writes exactly one transaction per run and appends `run_recovered`.
 set, so it can neither clear nor populate another run's `worker_stopped_at_us`:
 an older unresolved block survives any number of later recoveries and later
 attempts (§3.7).
+
+> **Amendment (approved 2026-12-22, task 04).** The per-run closure is the
+> declared public command `Repository.close_interrupted_run(run_id, result,
+> event, *, worker_stopped_at_us=None) -> Run` (decision C(i), option (a)):
+> one `BEGIN IMMEDIATE` per open run, appends the caller-supplied
+> `run_recovered` event, performs no file or process work. Task 11's
+> `recover_startup` orchestrates which runs to close and with what outcome;
+> it never opens its own transaction.
 
 **Retry after recovery** is a separate transaction (`create_run`, §3.7 point 1)
 that re-evaluates `may_still_write(:job)` across all runs. Recovery closing the
@@ -1464,6 +1503,16 @@ a 2019 job stays deletable without anyone asserting an unknown historical worker
 is stopped. A numeric PID appearing in legacy metadata is retained as source
 metadata only and is never used as liveness evidence. The importer does not call
 `finalize_success` and does not act as a worker adapter — that is task 05.
+
+> **Amendment (approved 2026-12-22, task 04).** The per-record atomic write is
+> the declared command `Repository.import_legacy_record(...)` (decision B(i)):
+> one normalized `LegacyJobRecord` — its runs, transcript candidates (with
+> caller-allocated revision ids), artifact rows, `legacy_imports` upsert and
+> `import_checkpoints` row — commits in a single `BEGIN IMMEDIATE`. The importer
+> (task 07) owns mapping policy, allocates run and revision ids per
+> `records.md` §2b, and calls this once per record; a replay of the same
+> `(import_id, cursor)` with a done checkpoint is an idempotent no-op, and a
+> colliding `public_id` raises `Conflict{code:'duplicate_public_id'}`.
 
 ## 13. Fixtures, characterization tests, and what they do not prove
 

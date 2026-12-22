@@ -174,6 +174,10 @@ def allocate_artifact_id() -> str:
     return uuid4().hex
 
 
+def allocate_run_id() -> str:
+    return uuid4().hex
+
+
 @dataclass(frozen=True)
 class RevisionDraft:
     id: str
@@ -613,5 +617,6 @@ __all__ = [
     "SpeakerDraft", "StorageError", "StorageUnavailable", "TimedRevisionPrecondition",
     "TranscriptRevision", "UNSET", "UnsetType", "ValidationError", "VersionPrecondition",
     "WorkerClaim", "WorkerProbe", "allocate_artifact_id", "allocate_revision_id",
+    "allocate_run_id",
     "check_precondition",
 ]

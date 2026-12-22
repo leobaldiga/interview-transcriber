@@ -1,5 +1,5 @@
 # SQLite task 04: job-repositories
-Status: task scaffold only; implementation not started.
+Status: implemented on branch task/sqlite-04-job-repositories (PR #20); see Handoff below.
 Supersedes: docs/sqlite/tasks/04-job-repositories.md as written at c082af7 (pre-contract-rewrite).
 Integration base for this proposal: feature/sqlite @ ef1fb74 (PR #17 merged).
 Task branch: task/sqlite-04-job-repositories   PR: #20   (branch and PR numbers retained)
@@ -76,9 +76,33 @@ the canonical mapping.
 - Q9 — retention policy for superseded artifact generations: blocks deletion authorization beyond the §4 protocol; until decided, promotion authorizes nothing.
 - Q10 — recording-deletion UI surface: §4.4 defines the protocol; exposure is undecided; does not block the gate implementation.
 - Q11 — who may clear `cleanup_blocked` when liveness cannot be proven: gates task 11's recovery path and §9.5's clearing path; task 04's `mark_worker_stopped` `confirmation=` path records the liveness proof and the operator assertion record, and does not itself resolve who is eligible to assert it (Q11). Recovery and clearing timing is task 11's.
-- A, B and C — composition decisions on the transaction-owning side: **A** atomic job+initial-run acceptance, **B** atomic imported-record+checkpoint, **C** the callable boundary between 11's recovery orchestration and this task's per-run closure. Each may require one additional committing command or a settled callable surface here, so this task's *interface* is not fully design-settled while they are open; the commands already listed under Scope, and their atomicity requirements, are unchanged and testable now (`docs/sqlite/ownership-matrix.md` §6.6, §8).
-- D — the baseline operator-confirmation wording in `contracts.md` §9.4/§3.4: a documentation clarification only. The declared field mapping and `mark_worker_stopped(confirmation=...)` behaviour are unchanged whether or not it is approved.
+- A, B and C — composition decisions on the transaction-owning side: **RESOLVED 2026-12-22, all approved**: **A(i)** `Repository.accept_job(draft, run) -> tuple[Job, Run]` (job row + run row + acceptance event + `current_run_id` pointer in one transaction), **B(i)** `Repository.import_legacy_record(...)` (one normalized legacy record + its `import_checkpoints` row in one transaction; task 07 owns mapping policy and caller-allocates run/revision ids per `records.md` §2b), **C(i) option (a)** `Repository.close_interrupted_run(run_id, result, event, *, worker_stopped_at_us=None) -> Run` (one `BEGIN IMMEDIATE` per open run, appends `run_recovered`, no file or process work). Implemented and tested.
+- D — the baseline operator-confirmation wording in `contracts.md` §9.4/§3.4: a documentation clarification only. The declared field mapping and `mark_worker_stopped(confirmation=...)` behaviour are unchanged whether or not it is approved. Still open; gates nothing implemented.
 
-## Handoff
+## Handoff (2026-12-22, implemented)
 
-Not started. At completion report: head SHA recorded on draft PR #20; implemented interfaces and gates; transaction/deletion semantics; actual test commands/results/skips; limitations; downstream tasks unblocked. Do not merge, deploy, migrate live data, restart services, or change GPU/model-loading settings.
+- `storage/repository.py` implements every committing command listed under
+  Scope plus the three decision-A/B/C commands above. The recovery closure is
+  the PUBLIC `close_interrupted_run` (decision C(i) option (a)), not the
+  internal `_close_interrupted_run` the older text describes.
+- One added surface beyond the brief: `Repository.register_storage_root(root_id,
+  kind, label, *, enabled=True)` — an idempotent `storage_roots` upsert needed
+  because `artifacts.root_id` has a deferred FK to `storage_roots`. Flagged
+  for review in PR #20.
+- `storage/records.py` gained `allocate_run_id()` (exported) for the import
+  caller, per the `records.md` §2b amendment.
+- Tests: `tests/test_storage_repository.py` (61 tests) — accept_job atomicity
+  via a `CountingDatabase` transaction counter; §3.7 gate cases (a)–(h)
+  referenced by section only with fake probes; finalize_success full-span
+  atomicity and failure cases; the three-state precondition matrix; idempotent
+  no-ops; the W9 split-pointer attach case; §5.5 resolution ordering;
+  claim/deletion/stop gates; catalog and dictionary behavior; import atomicity
+  and idempotent replay; private primitives refuse to run outside a
+  transaction.
+- Full suite green on the task branch (370 passed, 1 skipped at the time of
+  the PR).
+- Not done here (correctly out of scope): task 05 transcript policy, task 07
+  import orchestration, task 08 `CatalogService` seam, task 09 worker adapter,
+  task 11 recovery policy.
+
+Do not merge, deploy, migrate live data, restart services, or change GPU/model-loading settings.
