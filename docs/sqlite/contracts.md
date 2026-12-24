@@ -1033,7 +1033,7 @@ class Repository:                                  # owner 04 — storage/reposi
 > `docs/sqlite/records.md`; the one-transaction-per-command rule of §6.2
 > (ownership-matrix) applies to each. `Repository.register_storage_root(root_id,
 > kind, label)` was also added as a small idempotent upsert so `storage_roots`
-> rows exist before artifacts reference them; it is flagged for review in PR #20.
+> rows exist before artifacts reference them; approved 2026-12-22.
 > The `JobService.accept_job` declaration below is unchanged: 09's service
 > delegates to the repository command instead of composing `create_job` +
 > `create_run`.

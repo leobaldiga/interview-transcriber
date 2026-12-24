@@ -87,8 +87,8 @@ the canonical mapping.
   internal `_close_interrupted_run` the older text describes.
 - One added surface beyond the brief: `Repository.register_storage_root(root_id,
   kind, label, *, enabled=True)` — an idempotent `storage_roots` upsert needed
-  because `artifacts.root_id` has a deferred FK to `storage_roots`. Flagged
-  for review in PR #20.
+  because `artifacts.root_id` has a deferred FK to `storage_roots`. Approved
+  2026-12-22.
 - `storage/records.py` gained `allocate_run_id()` (exported) for the import
   caller, per the `records.md` §2b amendment.
 - Tests: `tests/test_storage_repository.py` (61 tests) — accept_job atomicity

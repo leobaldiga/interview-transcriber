@@ -164,20 +164,18 @@ and in the §11 range expression — never repeated in another task's `Blocks:` 
 > `Repository.close_interrupted_run`. The task rows themselves are unchanged;
 > this note governs.
 
-## 6. Write-path inventory (complete only up to §6.6's and §8's open gaps)
+## 6. Write-path inventory
 
 Every write path a **declared** command can express is listed. "Declared" cites
 `contracts.md` §6 by class and method; `records.md` §7 carries the canonical import
 mapping. A path is never assumed to be a public method merely because the behavior
 exists.
 
-This inventory does **not** claim completeness over all intended behavior. Two
-required writes — atomic job-plus-initial-run acceptance (`contracts.md` §9.2) and
-atomic imported-record-plus-checkpoint (§12) — have no owning declared command, and
-recovery's per-run closure has no settled callable boundary between 11 and 04.
-They are recorded as open decisions A and B in §6.6 and C in §8, not omitted here.
-"Every write path is listed" therefore holds only for behavior the current
-declarations can express.
+The writes formerly recorded as gaps are owned by declared commands: atomic
+job-plus-initial-run acceptance (`contracts.md` §9.2) by `accept_job` (decision
+A(i)), atomic imported-record-plus-checkpoint (§12) by `import_legacy_record`
+(decision B(i)), and recovery's per-run closure by the public
+`close_interrupted_run` (decision C(i) option (a)) — all approved 2026-12-22.
 
 ### 6.1 Foundation writes (owner 02)
 
@@ -212,7 +210,7 @@ Each is exactly one `BEGIN IMMEDIATE`, never nested, never independently committ
 | `accept_job` (decision A(i), approved 2026-12-22) | 04 | 09 (`JobService.accept_job` delegates) | job row + run row + `accepted` event + `current_run_id` in one transaction (§9.2) |
 | `import_legacy_record` (decision B(i), approved 2026-12-22) | 04 | 07 (per record, with mapping policy) | one normalized record + `import_checkpoints` row in one transaction; idempotent replay on a done checkpoint |
 | `close_interrupted_run` (decision C(i) option (a), approved 2026-12-22) | 04 | 11 (`recover_startup` decides which runs) | one transaction per open run, appends `run_recovered`; no file or process work |
-| `register_storage_root` (added with task 04, flagged for review in PR #20) | 04 | 03 (before any artifact insert) | idempotent `storage_roots` upsert so artifact FKs have targets |
+| `register_storage_root` (added with task 04, approved 2026-12-22) | 04 | 03 (before any artifact insert) | idempotent `storage_roots` upsert so artifact FKs have targets |
 | `create_group` (via `CatalogService.create_group`) | 04 | 08 | group row; unique name constraint |
 | `delete_group` (via `CatalogService.delete_group`) | 04 | 08 | refused while referenced (`ON DELETE RESTRICT`, `records.md` §1) |
 | `upsert_dictionary` (via `CatalogService.upsert_dictionary`) | 04 persistence; 05 precedence policy | 08 | §11 partial unique indexes enforced; one commit |
@@ -493,11 +491,11 @@ acceptance tests to pass?" — is in §12.
 | 04 | 02's schema plus every record and exception it returns or raises, imported. Nothing from 03 or 05. |
 | 05 | 04's declared committing commands and 02's declarations. |
 | 06 | 02's legacy record declarations, and 03's path/root utilities (its scan resolves roots through task 03). |
-| 07 | 04's committing commands, 06's scan output, 02's declarations; an atomic checkpoint path is blocked on §6.6 open decision B. |
+| 07 | 04's committing commands, 06's scan output, 02's declarations; the atomic checkpoint path is `Repository.import_legacy_record` (decision B(i)). |
 | 08 | 04's group and dictionary committing commands, 02's declarations, and 03's publication/file primitives (its no-clobber acceptance test uses them). |
 | 09 | 04's job/run commands, 03's `prepare`, 08's seam. |
 | 10 | 04's commands, 05's policy, 09's routes and pipeline, 03's publication. |
-| 11 | 04's declared committing commands, 09's probe interface, and 04's per-run recovery operation behind the callable boundary recorded as open in §8 (this is not a declared interface and 11's orchestration surface is `JobService.recover_startup()`). |
+| 11 | 04's declared committing commands, 09's probe interface, and `Repository.close_interrupted_run` (decision C(i) option (a)); 11's orchestration surface is `JobService.recover_startup()`. |
 | 12 | 02–11 complete. |
 
 No task's acceptance requires a deliverable owned by a task it does not depend on.
@@ -563,23 +561,19 @@ Revision 2 wrongly made Q9 a task-12 cutover gate (it is a retention-execution
 gate) and omitted Q8. Both are corrected here. **Explicit operator approval remains
 required for cutover, independently of these questions.**
 
-Four open **design** decisions are recorded; none is a product decision.
+Four **design** decisions were recorded; none is a product decision.
+Three are resolved (2026-12-22) and implemented on task 04's interface:
 **A — atomic job acceptance composition** (`accept_job` on `JobService` versus two
-single-transaction `Repository` commands, §6.6), **B — import checkpoint atomicity**
-(no declared command writes `import_checkpoints`, §6.6), **C — the callable boundary
-between 11's recovery orchestration and 04's per-run transaction (§8)** and
-**D — the wording of the baseline operator-confirmation sentences** that name run
-columns `records.md` does not declare (§13). They gate, respectively, task 09's
-atomic-acceptance acceptance claim, task 07's atomic-checkpoint claim, task 11's
-recovery-delegation claim (with 09's `recover_startup` composition), and nothing
-implemented at all: D is a clarification of baseline text, and the declared field
-mapping in §8 stands whether or not it is approved. A, B and C also bear on **task
-04's** deliverables: each would require either one additional committing command or
-a settled callable surface on the transaction-owning side, so task 04's interface is
-not fully design-settled while they are open — although the commands it already
-declares, and their atomicity requirements, are unchanged. All four are stated as
-targets or pending clarifications, not as satisfied requirements, until one bounded
-option is approved.
+single-transaction `Repository` commands, §6.6) as option (i),
+**B — import checkpoint atomicity** (`import_checkpoints`, §6.6) as option (i), and
+**C — the callable boundary between 11's recovery orchestration and 04's per-run
+transaction (§8)** as option (a). They are implemented by
+`Repository.accept_job`, `Repository.import_legacy_record` and the public
+`Repository.close_interrupted_run` (§6.2 rows above). **D — the wording of the
+baseline operator-confirmation sentences** that name run columns `records.md` does
+not declare (§13) remains open; it gates nothing implemented, and the declared
+field mapping in §8 stands whether or not it is approved. Task 04's interface is
+therefore design-settled apart from D's wording clarification.
 
 > **Amendment (approved 2026-12-22, task 04).** Decisions A, B and C are now
 > resolved — A and B as option (i), C as option (a) — and implemented by
