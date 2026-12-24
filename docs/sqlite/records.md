@@ -295,6 +295,14 @@ byte, and the same value must be carried into the commit unchanged.
 | artifact | `allocate_artifact_id()` inside `ArtifactService.prepare` | before staging | `PreparedArtifact.id`, and inside `relative_path` |
 | generation | the repository, **inside** the commit (`MAX(generation)+1` per `(job_id, kind)`) | during the insert | `Artifact.generation`; never in a path |
 
+> **Amendment (approved 2026-12-22, task 04, decision B(i)).** Legacy imports
+> are the one exception on the run row: `Repository.import_legacy_record` takes
+> caller-allocated run ids (`allocate_run_id()`, declared here alongside
+> `allocate_revision_id()`), because each transcript candidate and artifact row
+> must name its target run inside the same call. The command never reallocates
+> an id the caller passed, so rule 2's commit-carries-the-same-value property
+> holds unchanged.
+
 Rules:
 
 1. `ArtifactService.prepare(public_id, run_id, revision_id, kind, data)` receives
