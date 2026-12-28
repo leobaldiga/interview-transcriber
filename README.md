@@ -107,7 +107,7 @@ See [GPU selection](docs/gpu-selection.md) and [Pascal profile details](docs/pas
 5. Enable Include model smoke tests and run Test selected configuration.
 6. Submit a short real two-speaker recording; verify text, speaker assignment, and GPU allocation before processing long interviews.
 
-On an unconfigured multi-GPU machine, choose a default or explicit job override before submission. Devices are saved by UUID, not an index that can reorder. Per-job overrides are under Advanced Settings; queued/running jobs retain their submitted settings.
+On an unconfigured multi-GPU machine, choose a default or explicit job override before submission. Devices are saved by UUID, not an index that can reorder. Per-job overrides are under Advanced Settings; queued/running jobs retain the submitted settings.
 
 Whisper finishes and exits before pyannote starts. Missing selected devices fail rather than silently moving work onto another GPU or CPU. On the tested 1050 Ti, supported CTranslate2 modes were `float32`, `int8`, and `int8_float32`; the application's automatic policy prefers `int8_float32` among those. Check completed-job execution metadata for the actual production selection.
 
@@ -248,4 +248,4 @@ The application has no authentication. Restrict ports 8765 and 8002 to localhost
 
 ## License
 
-Original application code is licensed under the [MIT License](LICENSE). Third-party libraries, model weights, and binaries remain subject to their own licenses and access terms.
+Original application code is licensed under the [MIT + No Capture License (MITNC-1.1)](LICENSE), SPDX identifier `LicenseRef-MITNC-1.1` — a source-available license, not OSI open source. Third-party libraries, model weights, and binaries remain subject to their own licenses and access terms.
